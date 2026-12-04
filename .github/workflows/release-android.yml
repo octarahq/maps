@@ -31,33 +31,52 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x android/gradlew
 
-      - name: Build Android Release APK
-        run: cd android && ./gradlew assembleRelease
+      - name: Decode Android Keystore
+        if: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+        run: |
+          echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 --decode > android/release.keystore
 
-      - name: Prepare APK name with tag version
-        id: prepare_apk
+      - name: Build Android Release APK and AAB
+        env:
+          ANDROID_KEYSTORE_PATH: release.keystore
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: cd android && ./gradlew assembleRelease bundleRelease
+
+      - name: Prepare APK and AAB names with tag version
+        id: prepare_artifacts
         run: |
           VERSION="${GITHUB_REF_NAME#*-}"
           [ -z "$VERSION" ] && VERSION="latest"
-          NEW_NAME="maps-${VERSION}.apk"
+          NEW_APK="maps-${VERSION}.apk"
+          NEW_AAB="maps-${VERSION}.aab"
 
           APK_PATH=$(find android/app/build/outputs/apk/release/ -name "*.apk" | head -n 1)
+          AAB_PATH=$(find android/app/build/outputs/bundle/release/ -name "*.aab" | head -n 1)
 
           if [ -z "$APK_PATH" ]; then
             echo "Erreur : Aucun APK trouvé dans android/app/build/outputs/apk/release/"
             exit 1
           fi
 
-          cp "$APK_PATH" "$NEW_NAME"
-          echo "apk_file=$NEW_NAME" >> "$GITHUB_OUTPUT"
+          if [ -z "$AAB_PATH" ]; then
+            echo "Erreur : Aucun AAB trouvé dans android/app/build/outputs/bundle/release/"
+            exit 1
+          fi
 
-      - name: Upload APK to GitHub Release
+          cp "$APK_PATH" "$NEW_APK"
+          cp "$AAB_PATH" "$NEW_AAB"
+          echo "apk_file=$NEW_APK" >> "$GITHUB_OUTPUT"
+          echo "aab_file=$NEW_AAB" >> "$GITHUB_OUTPUT"
+
+      - name: Upload APK and AAB to GitHub Release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${GITHUB_REF_NAME}"
           if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" "${{ steps.prepare_apk.outputs.apk_file }}" --title "Release $TAG" --generate-notes
+            gh release create "$TAG" "${{ steps.prepare_artifacts.outputs.apk_file }}" "${{ steps.prepare_artifacts.outputs.aab_file }}" --title "Release $TAG" --generate-notes
           else
-            gh release upload "$TAG" "${{ steps.prepare_apk.outputs.apk_file }}" --clobber
+            gh release upload "$TAG" "${{ steps.prepare_artifacts.outputs.apk_file }}" "${{ steps.prepare_artifacts.outputs.aab_file }}" --clobber
           fi
