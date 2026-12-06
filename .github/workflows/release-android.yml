@@ -1,9 +1,10 @@
-name: Build and Upload Android Release APK
+name: Build and Upload Mobile Releases
 
 on:
   push:
     tags:
       - 'android-*'
+      - 'ios-*'
       - 'all-*'
   release:
     types: [published]
@@ -13,7 +14,7 @@ permissions:
   contents: write
 
 jobs:
-  build-and-upload:
+  build-android:
     runs-on: ubuntu-latest
     if: startsWith(github.ref_name, 'android-') || startsWith(github.ref_name, 'all-') || github.event_name == 'workflow_dispatch'
 
@@ -45,12 +46,10 @@ jobs:
         run: cd android && ./gradlew assembleRelease bundleRelease
 
       - name: Prepare APK and AAB names with tag version
-        id: prepare_artifacts
         run: |
           VERSION="${GITHUB_REF_NAME#*-}"
           [ -z "$VERSION" ] && VERSION="latest"
-          NEW_APK="maps-${VERSION}.apk"
-          NEW_AAB="maps-${VERSION}.aab"
+          mkdir -p dist-android
 
           APK_PATH=$(find android/app/build/outputs/apk/release/ -name "*.apk" | head -n 1)
           AAB_PATH=$(find android/app/build/outputs/bundle/release/ -name "*.aab" | head -n 1)
@@ -65,18 +64,97 @@ jobs:
             exit 1
           fi
 
-          cp "$APK_PATH" "$NEW_APK"
-          cp "$AAB_PATH" "$NEW_AAB"
-          echo "apk_file=$NEW_APK" >> "$GITHUB_OUTPUT"
-          echo "aab_file=$NEW_AAB" >> "$GITHUB_OUTPUT"
+          cp "$APK_PATH" "dist-android/maps-${VERSION}.apk"
+          cp "$AAB_PATH" "dist-android/maps-${VERSION}.aab"
 
-      - name: Upload APK and AAB to GitHub Release
+      - name: Upload Android artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-release
+          path: dist-android/*
+
+  build-ios:
+    runs-on: macos-latest
+    if: startsWith(github.ref_name, 'ios-') || startsWith(github.ref_name, 'all-') || github.event_name == 'workflow_dispatch'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+          cache: 'gradle'
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x android/gradlew
+
+      - name: Build unsigned iOS app
+        run: |
+          xcodebuild \
+            -project android/iosApp/iosApp.xcodeproj \
+            -scheme iosApp \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath android/iosApp/build \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Package unsigned IPA for SideStore
+        run: |
+          VERSION="${GITHUB_REF_NAME#*-}"
+          [ -z "$VERSION" ] && VERSION="latest"
+
+          APP_PATH=$(find android/iosApp/build/Build/Products/Release-iphoneos/ -maxdepth 1 -name "*.app" | head -n 1)
+          if [ -z "$APP_PATH" ]; then
+            echo "Erreur : Aucun .app trouvé dans android/iosApp/build/Build/Products/Release-iphoneos/"
+            exit 1
+          fi
+
+          rm -rf Payload dist-ios
+          mkdir -p Payload dist-ios
+          cp -R "$APP_PATH" Payload/
+          rm -rf Payload/*.app/_CodeSignature
+          zip -qr "dist-ios/maps-${VERSION}-unsigned.ipa" Payload
+
+      - name: Upload iOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-release
+          path: dist-ios/*
+
+  publish-release:
+    needs: [build-android, build-ios]
+    runs-on: ubuntu-latest
+    if: ${{ !cancelled() && (needs.build-android.result == 'success' || needs.build-ios.result == 'success') && (needs.build-android.result == 'success' || needs.build-android.result == 'skipped') && (needs.build-ios.result == 'success' || needs.build-ios.result == 'skipped') }}
+
+    steps:
+      - name: Download Android artifacts
+        if: needs.build-android.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: android-release
+          path: release-assets
+
+      - name: Download iOS artifacts
+        if: needs.build-ios.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: ios-release
+          path: release-assets
+
+      - name: Upload assets to GitHub Release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${GITHUB_REF_NAME}"
           if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" "${{ steps.prepare_artifacts.outputs.apk_file }}" "${{ steps.prepare_artifacts.outputs.aab_file }}" --title "Release $TAG" --generate-notes
+            gh release create "$TAG" release-assets/* --title "Release $TAG" --generate-notes
           else
-            gh release upload "$TAG" "${{ steps.prepare_artifacts.outputs.apk_file }}" "${{ steps.prepare_artifacts.outputs.aab_file }}" --clobber
+            gh release upload "$TAG" release-assets/* --clobber
           fi

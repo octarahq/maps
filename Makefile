@@ -34,27 +34,27 @@ deploy:
 	go build -o maps ./backend/main.go
 	orion deploy
 
-.PHONY: data-get build-api run-api web-dev mobile-build clean build-android run-android release android api all
+.PHONY: data-get build-api run-api web-dev mobile-build clean build-android run-android release android ios api all
 
 release:
 	@TARGET="$(filter-out release,$(MAKECMDGOALS))"; \
 	TARGET_NAME=$$(echo $$TARGET | awk '{print $$1}'); \
 	VERSION=$$(echo $$TARGET | awk '{print $$2}'); \
 	if [ -z "$$TARGET_NAME" ] || [ -z "$$VERSION" ]; then \
-		echo "Erreur d'utilisation : make release <android|api|all> <x.y.z>"; \
-		echo "Exemple : make release android 1.0.0"; \
+		echo "Erreur d'utilisation : make release <android|ios|api|all> <x.y.z>"; \
+		echo "Exemple : make release ios 1.0.0"; \
 		exit 1; \
 	fi; \
 	case "$$TARGET_NAME" in \
-		android|api|all) ;; \
-		*) echo "Cible invalide '$$TARGET_NAME'. Choisissez parmi: android, api, all"; exit 1 ;; \
+		android|ios|api|all) ;; \
+		*) echo "Cible invalide '$$TARGET_NAME'. Choisissez parmi: android, ios, api, all"; exit 1 ;; \
 	esac; \
 	TAG="$$TARGET_NAME-v$$VERSION"; \
 	echo "Création et envoi du tag $$TAG vers GitHub..."; \
 	git tag "$$TAG" && git push origin "$$TAG" && \
 	echo "Tag $$TAG poussé ! GitHub Actions va construire et publier la release automatiquement."
 
-android api all:
+android ios api all:
 	@:
 
 %:
