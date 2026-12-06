@@ -286,22 +286,57 @@ func headsignsOverlap(a, b string) bool {
 	return na == nb || strings.Contains(na, nb) || strings.Contains(nb, na)
 }
 
+func pickBestStopMonCandidate(calls []stopMonCall, schedSec uint32, isArrival bool, match func(stopMonCall) bool) (stopMonCall, bool) {
+	bestScore := int(^uint(0) >> 1)
+	var best stopMonCall
+	found := false
+	for _, c := range calls {
+		if !match(c) {
+			continue
+		}
+		var score int
+		if isArrival {
+			if c.HasArr {
+				if schedSec > 0 {
+					score = absInt(int(c.AimedArrSec) - int(schedSec))
+				}
+			} else {
+				score = 100000
+			}
+		} else {
+			if c.HasDep {
+				if schedSec > 0 {
+					score = absInt(int(c.AimedDepSec) - int(schedSec))
+				}
+			} else {
+				score = 100000
+			}
+		}
+		if score < bestScore {
+			bestScore = score
+			best = c
+			found = true
+		}
+	}
+	return best, found
+}
+
 func findBestStopMonCall(calls []stopMonCall, cleanRID, tripUUID, trainNum, headsign string, schedSec uint32, isArrival bool) (stopMonCall, bool) {
 	if len(calls) == 0 {
 		return stopMonCall{}, false
 	}
 	if tripUUID != "" {
-		for _, c := range calls {
-			if c.TripUUID == tripUUID {
-				return c, true
-			}
+		if c, ok := pickBestStopMonCandidate(calls, schedSec, isArrival, func(c stopMonCall) bool {
+			return c.TripUUID == tripUUID
+		}); ok {
+			return c, true
 		}
 	}
 	if cleanRID != "" && trainNum != "" {
-		for _, c := range calls {
-			if c.CleanRID == cleanRID && c.VehicleName == trainNum {
-				return c, true
-			}
+		if c, ok := pickBestStopMonCandidate(calls, schedSec, isArrival, func(c stopMonCall) bool {
+			return c.CleanRID == cleanRID && c.VehicleName == trainNum
+		}); ok {
+			return c, true
 		}
 	}
 	if cleanRID != "" && schedSec > 0 {
