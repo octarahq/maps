@@ -23,6 +23,30 @@ func init() {
 	})
 }
 
+func resolveTransferEndpoint(lat, lon float64, ref string, allowNearest bool, headsign, line, mode string, level *string) (float64, float64) {
+	if ref == "" && !allowNearest && line == "" {
+		return lat, lon
+	}
+	res := osm.ResolvePlatform(osm.PlatformQuery{
+		Lat:          lat,
+		Lon:          lon,
+		Ref:          ref,
+		AllowNearest: allowNearest,
+		Headsign:     headsign,
+		Line:         line,
+		Mode:         mode,
+	})
+	if res.Found {
+		if res.Platform.Lat != 0 || res.Platform.Lon != 0 {
+			lat, lon = res.Platform.Lat, res.Platform.Lon
+		}
+		if *level == "" {
+			*level = res.Platform.Level
+		}
+	}
+	return lat, lon
+}
+
 func handleOSMTransferGuide(c *gin.Context, _ engine.Engine) {
 	fromLat, errFLat := strconv.ParseFloat(c.Query("from_lat"), 64)
 	fromLon, errFLon := strconv.ParseFloat(c.Query("from_lon"), 64)
@@ -35,26 +59,18 @@ func handleOSMTransferGuide(c *gin.Context, _ engine.Engine) {
 
 	fromLevel := c.Query("from_level")
 	toLevel := c.Query("to_level")
-	fromNearest := c.Query("from_nearest") == "true"
-	toNearest := c.Query("to_nearest") == "true"
-	fromRef := c.Query("from_ref")
-	if fromRef != "" || fromNearest {
-		if p, ok := osm.FindPlatformWithFallback(fromLat, fromLon, fromRef, fromNearest); ok {
-			fromLat, fromLon = p.Lat, p.Lon
-			if fromLevel == "" {
-				fromLevel = p.Level
-			}
-		}
-	}
-	toRef := c.Query("to_ref")
-	if toRef != "" || toNearest {
-		if p, ok := osm.FindPlatformWithFallback(toLat, toLon, toRef, toNearest); ok {
-			toLat, toLon = p.Lat, p.Lon
-			if toLevel == "" {
-				toLevel = p.Level
-			}
-		}
-	}
+	fromLat, fromLon = resolveTransferEndpoint(
+		fromLat, fromLon,
+		c.Query("from_ref"), c.Query("from_nearest") == "true",
+		c.Query("from_headsign"), c.Query("from_line"), c.Query("from_mode"),
+		&fromLevel,
+	)
+	toLat, toLon = resolveTransferEndpoint(
+		toLat, toLon,
+		c.Query("to_ref"), c.Query("to_nearest") == "true",
+		c.Query("to_headsign"), c.Query("to_line"), c.Query("to_mode"),
+		&toLevel,
+	)
 
 	wheelchair := c.Query("wheelchair") == "true"
 	res := osm.FindIndoorRoute(fromLat, fromLon, fromLevel, toLat, toLon, toLevel, wheelchair)
