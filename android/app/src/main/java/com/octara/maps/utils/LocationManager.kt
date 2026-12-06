@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Looper
 import androidx.core.content.ContextCompat
+import com.google.android.gms.location.CurrentLocationRequest
 import com.google.android.gms.location.LocationCallback
 import com.google.android.gms.location.LocationRequest
 import com.google.android.gms.location.LocationResult
@@ -25,16 +26,65 @@ object LocationManager {
     private val _lastFixMillis = MutableStateFlow(0L)
     val lastFixMillis: StateFlow<Long> = _lastFixMillis.asStateFlow()
 
+    private val _lastFixSpeedMps = MutableStateFlow<Float?>(null)
+    val lastFixSpeedMps: StateFlow<Float?> = _lastFixSpeedMps.asStateFlow()
+
+    private val _lastFixAccuracyM = MutableStateFlow<Float?>(null)
+    val lastFixAccuracyM: StateFlow<Float?> = _lastFixAccuracyM.asStateFlow()
+
+    private const val NAV_MAX_ACCEPTABLE_ACCURACY_M = 150f
+    private const val NAV_MAX_STALE_FIX_MS = 18_000L
+
     private var isTracking = false
     private var highAccuracyMode = false
     private var locationCallback: LocationCallback? = null
     private var sysListener: android.location.LocationListener? = null
+    private var lastAcceptedLocation: android.location.Location? = null
+    private var lastAcceptedTimeMs: Long = 0L
 
     private fun publishLocation(loc: android.location.Location, freshFix: Boolean) {
+        val now = System.currentTimeMillis()
+        val rawTime = loc.time
+        val fixTime = if (rawTime > 0L && rawTime <= now + 5_000L) {
+            rawTime.coerceAtMost(now)
+        } else {
+            now
+        }
+
+        if (freshFix && (now - fixTime) > NAV_MAX_STALE_FIX_MS) {
+            if (_currentLocation.value == null && !highAccuracyMode) {
+                _currentLocation.value = Pair(loc.latitude.toFloat(), loc.longitude.toFloat())
+                _lastFixMillis.value = fixTime
+            }
+            return
+        }
+
+        if (highAccuracyMode && freshFix) {
+            if (loc.hasAccuracy() && loc.accuracy > NAV_MAX_ACCEPTABLE_ACCURACY_M) {
+                return
+            }
+            val prev = lastAcceptedLocation
+            if (prev != null && (fixTime - lastAcceptedTimeMs) <= 15_000L) {
+                if (fixTime < lastAcceptedTimeMs - 1_000L) {
+                    return
+                }
+                if (prev.hasAccuracy() && prev.accuracy <= 40f &&
+                    loc.hasAccuracy() && loc.accuracy > maxOf(75f, prev.accuracy * 2.5f)
+                ) {
+                    return
+                }
+            }
+        }
+
         _currentLocation.value = Pair(loc.latitude.toFloat(), loc.longitude.toFloat())
-        val ts = if (freshFix) System.currentTimeMillis() else if (loc.time > 0L) loc.time else System.currentTimeMillis()
-        if (ts >= _lastFixMillis.value || freshFix) {
-            _lastFixMillis.value = ts
+        _lastFixSpeedMps.value = if (freshFix && loc.hasSpeed()) loc.speed else null
+        _lastFixAccuracyM.value = if (loc.hasAccuracy()) loc.accuracy else null
+        if (fixTime >= _lastFixMillis.value || (freshFix && fixTime >= lastAcceptedTimeMs)) {
+            _lastFixMillis.value = fixTime
+        }
+        if (freshFix) {
+            lastAcceptedLocation = loc
+            lastAcceptedTimeMs = fixTime
         }
     }
 
@@ -52,6 +102,10 @@ object LocationManager {
     fun setHighAccuracyNavigation(context: Context, enabled: Boolean) {
         if (highAccuracyMode == enabled && isTracking) return
         highAccuracyMode = enabled
+        lastAcceptedLocation = null
+        lastAcceptedTimeMs = 0L
+        _lastFixSpeedMps.value = null
+        _lastFixAccuracyM.value = null
         stopTracking(context)
         startLocationUpdates(context)
     }
@@ -74,7 +128,12 @@ object LocationManager {
         val appCtx = context.applicationContext
         val fusedClient = LocationServices.getFusedLocationProviderClient(appCtx)
         val cts = CancellationTokenSource()
-        fusedClient.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, cts.token)
+        val currentReq = CurrentLocationRequest.Builder()
+            .setPriority(Priority.PRIORITY_HIGH_ACCURACY)
+            .setMaxUpdateAgeMillis(10_000L)
+            .setDurationMillis(8_000L)
+            .build()
+        fusedClient.getCurrentLocation(currentReq, cts.token)
             .addOnSuccessListener { loc ->
                 if (loc != null) publishLocation(loc, freshFix = true)
             }
@@ -97,7 +156,12 @@ object LocationManager {
         }
 
         val cts = CancellationTokenSource()
-        fusedClient.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, cts.token)
+        val currentReq = CurrentLocationRequest.Builder()
+            .setPriority(Priority.PRIORITY_HIGH_ACCURACY)
+            .setMaxUpdateAgeMillis(10_000L)
+            .setDurationMillis(8_000L)
+            .build()
+        fusedClient.getCurrentLocation(currentReq, cts.token)
             .addOnSuccessListener { loc ->
                 if (loc != null) {
                     publishLocation(loc, freshFix = true)
@@ -114,11 +178,6 @@ object LocationManager {
         val request = LocationRequest.Builder(priority, intervalMs)
             .setMinUpdateIntervalMillis(minIntervalMs)
             .setMinUpdateDistanceMeters(minDistM)
-            .apply {
-                if (highAccuracyMode) {
-                    setMaxUpdateDelayMillis(5_000L)
-                }
-            }
             .build()
 
         val callback = object : LocationCallback() {
@@ -148,10 +207,15 @@ object LocationManager {
                 override fun onProviderDisabled(provider: String) {}
             }
             sysListener = listener
-            for (p in listOf(
-                android.location.LocationManager.NETWORK_PROVIDER,
-                android.location.LocationManager.GPS_PROVIDER
-            )) {
+            val providers = if (highAccuracyMode) {
+                listOf(android.location.LocationManager.GPS_PROVIDER)
+            } else {
+                listOf(
+                    android.location.LocationManager.NETWORK_PROVIDER,
+                    android.location.LocationManager.GPS_PROVIDER
+                )
+            }
+            for (p in providers) {
                 runCatching {
                     if (sysLm.isProviderEnabled(p)) {
                         sysLm.requestLocationUpdates(p, minIntervalMs, minDistM, listener, Looper.getMainLooper())

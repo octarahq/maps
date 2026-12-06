@@ -49,10 +49,8 @@ object IndoorStepTracker : SensorEventListener {
         sensorManager = sm
 
         val stepDetector = sm.getDefaultSensor(Sensor.TYPE_STEP_DETECTOR)
-        hasStepDetector = stepDetector != null
-        if (stepDetector != null) {
+        hasStepDetector = stepDetector != null &&
             sm.registerListener(this, stepDetector, SensorManager.SENSOR_DELAY_UI)
-        }
 
         sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let { accel ->
             sm.registerListener(this, accel, SensorManager.SENSOR_DELAY_GAME)

@@ -1,10 +1,6 @@
 data/*
 !data/images/
-provider/data/sources/
-provider/data/state/
-provider/data/out/
-provider/data/pending_cases/
-provider/data/plans/rendered/
+
 .env
 # Orion CLI
 .orion/
