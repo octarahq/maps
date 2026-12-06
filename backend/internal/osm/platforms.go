@@ -3,6 +3,7 @@ package osm
 import (
 	"context"
 	"encoding/gob"
+	"log"
 	"math"
 	"os"
 	"path/filepath"
@@ -98,20 +99,38 @@ var (
 	trackSegGrid map[gridKey][]TrackSeg
 )
 
+func resolveOSMDataPath(relPath string) string {
+	candidates := []string{
+		relPath,
+		filepath.Join("..", relPath),
+		filepath.Join("../..", relPath),
+		filepath.Join("../../..", relPath),
+	}
+	for _, c := range candidates {
+		if _, err := os.Stat(c); err == nil {
+			return c
+		}
+	}
+	return relPath
+}
+
 func EnsureLoaded() {
 	loadOnce.Do(func() {
-		if loaded, err := loadFromCache(defaultCachePath); err == nil && len(loaded.Platforms) > 0 {
+		cachePath := resolveOSMDataPath(defaultCachePath)
+		if loaded, err := loadFromCache(cachePath); err == nil && len(loaded.Platforms) > 0 {
 			buildGrid(loaded)
 			return
 		}
-		data, err := parsePBFPlatforms(defaultPBFPath)
+		pbfPath := resolveOSMDataPath(defaultPBFPath)
+		data, err := parsePBFPlatforms(pbfPath)
 		if err != nil {
+			log.Printf("[osm] platforms disabled: failed to load %s or %s: %v", cachePath, pbfPath, err)
 			grid = make(map[gridKey][]Platform)
 			stopPosGrid = make(map[gridKey][]StopPosition)
 			trackSegGrid = make(map[gridKey][]TrackSeg)
 			return
 		}
-		_ = saveToCache(defaultCachePath, data)
+		_ = saveToCache(cachePath, data)
 		buildGrid(data)
 	})
 }
@@ -931,6 +950,20 @@ func ResolvePlatform(q PlatformQuery) PlatformResult {
 					Found:    true,
 				}
 			}
+
+			return PlatformResult{
+				Platform: Platform{
+					Ref:   sp.Ref,
+					Level: sp.Level,
+					Mode:  sp.Mode,
+					Lat:   sp.Lat,
+					Lon:   sp.Lon,
+				},
+				TrackLat: sp.Lat,
+				TrackLon: sp.Lon,
+				HasTrack: true,
+				Found:    true,
+			}
 		}
 	}
 
@@ -1011,11 +1044,10 @@ func findBestStopPosition(lat, lon float64, normRef, normMode, normLine, headsig
 					}
 				}
 				if normLine != "" && sp.LineRef != "" {
-					if tokenContains(sp.LineRef, normLine) {
-						score -= 150.0
-					} else {
-						score += 250.0
+					if !tokenContains(sp.LineRef, normLine) {
+						continue
 					}
+					score -= 150.0
 				}
 				if normHS != "" && len(sp.Headsigns) > 0 {
 					if headsignMatchesAny(normHS, sp.Headsigns) {
@@ -1139,6 +1171,9 @@ func findNearestPlatformNear(lat, lon float64, prefLevel, normRef, normMode stri
 					if p.Level == prefLevel {
 						score -= 100.0
 					} else {
+						if normRef == "" && dEdge > 6.0 {
+							continue
+						}
 						score += 100.0
 					}
 				}
