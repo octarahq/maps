@@ -280,12 +280,18 @@ private fun rememberIndoorTransferGuide(
     val toIsMetroOrTram = nextLeg?.route?.routeType == RouteType.METRO || nextLeg?.route?.routeType == RouteType.TRAM
     val fromRef = prevLeg?.arrivalPlatform?.takeIf { it.isNotBlank() } ?: leg.departurePlatform
     val toRef = nextLeg?.departurePlatform?.takeIf { it.isNotBlank() }
+    val fromLine = prevLeg?.route?.shortName?.takeIf { it.isNotBlank() }
+    val toLine = nextLeg?.route?.shortName?.takeIf { it.isNotBlank() }
+    val fromMode = prevLeg?.route?.routeType
+    val toMode = nextLeg?.route?.routeType
+    val fromHeadsign = prevLeg?.headsign?.takeIf { it.isNotBlank() }
+    val toHeadsign = nextLeg?.headsign?.takeIf { it.isNotBlank() }
 
     var guide by remember(leg.fromSID, leg.toSID, fromLat, fromLon, toLat, toLon, enabled) {
         mutableStateOf<com.octara.maps.utils.Api.IndoorRouteResult?>(null)
     }
 
-    LaunchedEffect(enabled, leg.fromSID, leg.toSID, fromLat, fromLon, toLat, toLon, fromRef, toRef, resyncKey) {
+    LaunchedEffect(enabled, leg.fromSID, leg.toSID, fromLat, fromLon, toLat, toLon, fromRef, toRef, fromLine, toLine, resyncKey) {
         if (!enabled) {
             guide = null
             return@LaunchedEffect
@@ -302,6 +308,12 @@ private fun rememberIndoorTransferGuide(
                 toRef = toRef,
                 fromNearest = fromIsMetroOrTram,
                 toNearest = toIsMetroOrTram,
+                fromLine = fromLine,
+                toLine = toLine,
+                fromMode = fromMode,
+                toMode = toMode,
+                fromHeadsign = fromHeadsign,
+                toHeadsign = toHeadsign,
                 wheelchair = false
             )
             if (res != null) {
