@@ -24,6 +24,9 @@ func LoadNetwork(path ...string) (*types.Network, error) {
 	defer file.Close()
 
 	var net types.Network
+	if fi, err := file.Stat(); err == nil && fi.Size() > 100<<20 {
+		net.StopTimes = make([]types.StopTime, 0, int(fi.Size()/65))
+	}
 	if err := gob.NewDecoder(file).Decode(&net); err != nil {
 		return nil, err
 	}
@@ -403,30 +406,45 @@ func EnrichTripsHeadsignWithTerminus(net *types.Network) {
 		return
 	}
 
-	type tripLast struct {
-		maxSeq uint16
-		sid    string
-	}
-	lastStops := make(map[string]tripLast, len(net.Trips))
-	for _, st := range net.StopTimes {
-		cur, ok := lastStops[st.TID]
-		if !ok || st.Seq >= cur.maxSeq {
-			lastStops[st.TID] = tripLast{maxSeq: st.Seq, sid: st.SId}
+	stopIdxByID := make(map[string]int32, len(net.Stops)*2)
+	for i, s := range net.Stops {
+		idx := int32(i + 1)
+		stopIdxByID[s.SID] = idx
+		if clean := IdRemoveIDFMPrefix(s.SID); clean != s.SID {
+			stopIdxByID[clean] = idx
 		}
 	}
 
-	stopsByID := IndexStopsByID(net.Stops)
+	tripIdxByID := make(map[string]int32, len(net.Trips))
+	for i := range net.Trips {
+		tid := net.Trips[i].TID
+		idx := int32(i)
+		tripIdxByID[tid] = idx
+		if clean := IdRemoveIDFMPrefix(tid); clean != tid {
+			if _, exists := tripIdxByID[clean]; !exists {
+				tripIdxByID[clean] = idx
+			}
+		}
+	}
+
+	best := make([]uint64, len(net.Trips))
+	for _, st := range net.StopTimes {
+		tIdx, ok := tripIdxByID[st.TID]
+		if !ok {
+			continue
+		}
+		seqKey := uint64(st.Seq) + 1
+		if seqKey >= (best[tIdx] >> 32) {
+			best[tIdx] = (seqKey << 32) | uint64(stopIdxByID[st.SId])
+		}
+	}
 
 	for i := range net.Trips {
-		t := &net.Trips[i]
-		ls, ok := lastStops[t.TID]
-		if !ok {
-			cleanTID := IdRemoveIDFMPrefix(t.TID)
-			ls, ok = lastStops[cleanTID]
-		}
-		if ok {
-			if stop, sOk := stopsByID[ls.sid]; sOk && stop.Name != "" {
-				t.Headsign = stop.Name
+		if b := best[i]; b != 0 {
+			if sIdx := uint32(b); sIdx > 0 {
+				if name := net.Stops[sIdx-1].Name; name != "" {
+					net.Trips[i].Headsign = name
+				}
 			}
 		}
 	}

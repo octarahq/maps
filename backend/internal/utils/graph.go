@@ -2,6 +2,7 @@ package utils
 
 import (
 	"cmp"
+	"runtime"
 	"slices"
 
 	"maps/backend/internal/types"
@@ -26,7 +27,6 @@ func BuildGraph(net *types.Network, calIndex ...*CalendarIndex) types.GraphType 
 
 	intern := make(map[string]string, len(net.Stops)+len(net.Routes)+4096)
 	graph := make(types.GraphType, len(net.Stops))
-	trips := IndexTripsByID(net.Trips)
 	tripIndexMap := make(map[string]uint32, len(net.Trips)*2)
 	for i, t := range net.Trips {
 		idx := uint32(i + 1)
@@ -38,31 +38,28 @@ func BuildGraph(net *types.Network, calIndex ...*CalendarIndex) types.GraphType 
 	}
 
 	stopsTime := net.StopTimes
-	type walkKey struct {
-		from string
-		to   string
-		kind uint8
-	}
-	savedStep := make(map[walkKey]bool)
 
 	type edgeKey struct {
 		from string
 		to   string
 		rid  string
 	}
-	edgeIndices := make(map[edgeKey]int)
+	edgeIndices := make(map[edgeKey]int, len(net.Stops)*2)
 
 	for i := 1; i < len(stopsTime); i++ {
 		prev := stopsTime[i-1]
 		curr := stopsTime[i]
 
 		if prev.TID == curr.TID {
-			trip := trips[curr.TID]
+			tripIndex := tripIndexMap[curr.TID]
+			var trip types.Trip
+			if tripIndex > 0 {
+				trip = net.Trips[tripIndex-1]
+			}
 			rid := internString(intern, trip.RID)
 			fromSID := internString(intern, prev.SId)
 			toSID := internString(intern, curr.SId)
 			headsign := internString(intern, trip.Headsign)
-			tripIndex := tripIndexMap[curr.TID]
 
 			var serviceID uint16
 			if ci != nil && trip.ServiceID != "" {
@@ -123,6 +120,19 @@ func BuildGraph(net *types.Network, calIndex ...*CalendarIndex) types.GraphType 
 			edges[j].Schedules = slices.Clip(edges[j].Schedules)
 		}
 	}
+
+	tripIndexMap = nil
+	edgeIndices = nil
+	stopsTime = nil
+	net.StopTimes = nil
+	runtime.GC()
+
+	type walkKey struct {
+		from string
+		to   string
+		kind uint8
+	}
+	savedStep := make(map[walkKey]bool)
 
 	for _, tr := range net.Transfers {
 		if tr.FromSID == tr.ToSID {
