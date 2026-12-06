@@ -74,6 +74,7 @@ import com.octara.maps.ui.components.LegNavigationState
 import com.octara.maps.ui.theme.AppTheme
 import com.octara.maps.utils.Api
 import com.octara.maps.utils.LocationManager
+import com.octara.maps.utils.TransitMotionTracker
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -194,6 +195,9 @@ fun TransitNavigationScreen(
 
     val realLocation by LocationManager.currentLocation.collectAsState()
     val lastFixMillis by LocationManager.lastFixMillis.collectAsState()
+    val lastFixSpeedMps by LocationManager.lastFixSpeedMps.collectAsState()
+    val lastFixAccuracyM by LocationManager.lastFixAccuracyM.collectAsState()
+    val motionState by TransitMotionTracker.state.collectAsState()
     var nowMillis by remember(trip) {
         mutableLongStateOf(System.currentTimeMillis())
     }
@@ -236,6 +240,9 @@ fun TransitNavigationScreen(
         liveTrip,
         realLocation,
         lastFixMillis,
+        lastFixSpeedMps,
+        lastFixAccuracyM,
+        motionState.lastDepartureAccelMillis,
         nowMillis,
         platformHints,
         resyncTick
@@ -246,8 +253,20 @@ fun TransitNavigationScreen(
             gpsFixMillis = lastFixMillis,
             nowMillis = nowMillis,
             tracker = tracker,
-            platformHints = platformHints
+            platformHints = platformHints,
+            gpsSpeedMps = lastFixSpeedMps,
+            gpsAccuracyM = lastFixAccuracyM,
+            motionAccelMillis = motionState.lastDepartureAccelMillis
         )
+    }
+
+    LaunchedEffect(motionState.lastDepartureAccelMillis) {
+        if (motionState.lastDepartureAccelMillis > 0L &&
+            progress.isAtStop &&
+            LocationManager.hasLocationPermission(context)
+        ) {
+            LocationManager.kickLocationRefresh(context)
+        }
     }
 
     LaunchedEffect(progress.activeLegIndex) {
@@ -258,11 +277,17 @@ fun TransitNavigationScreen(
         } else {
             com.octara.maps.utils.IndoorStepTracker.stop()
         }
+        if (activeLeg?.type == LegType.TRANSIT) {
+            TransitMotionTracker.start(context, activeLeg.route?.routeType)
+        } else {
+            TransitMotionTracker.stop()
+        }
     }
 
     DisposableEffect(Unit) {
         onDispose {
             com.octara.maps.utils.IndoorStepTracker.stop()
+            TransitMotionTracker.stop()
         }
     }
 

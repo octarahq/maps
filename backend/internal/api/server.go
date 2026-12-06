@@ -1,6 +1,9 @@
 package api
 
 import (
+	"runtime"
+	"runtime/debug"
+
 	"maps/backend/internal/api/pages"
 	"maps/backend/internal/api/routes"
 	"maps/backend/internal/engine"
@@ -14,6 +17,8 @@ func StartApi(engine engine.Engine) {
 	go func() {
 		osm.EnsureLoaded()
 		osm.EnsureIndoorLoaded()
+		runtime.GC()
+		debug.FreeOSMemory()
 	}()
 	gin.SetMode(gin.ReleaseMode)
 	router := gin.New()

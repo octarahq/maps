@@ -49,6 +49,17 @@ release:
 		android|api|all) ;; \
 		*) echo "Cible invalide '$$TARGET_NAME'. Choisissez parmi: android, api, all"; exit 1 ;; \
 	esac; \
+	if [ "$$TARGET_NAME" = "android" ] || [ "$$TARGET_NAME" = "all" ]; then \
+		GRADLE_FILE="android/app/build.gradle.kts"; \
+		CURRENT_CODE=$$(grep -oP 'versionCode\s*=\s*\K\d+' "$$GRADLE_FILE"); \
+		NEW_CODE=$$((CURRENT_CODE + 1)); \
+		sed -i "s/versionCode = $$CURRENT_CODE/versionCode = $$NEW_CODE/" "$$GRADLE_FILE"; \
+		sed -i "s/versionName = \"[^\"]*\"/versionName = \"$$VERSION\"/" "$$GRADLE_FILE"; \
+		echo "Bump Android versionCode $$CURRENT_CODE -> $$NEW_CODE (versionName = $$VERSION)"; \
+		git add "$$GRADLE_FILE" && \
+		git commit -m "chore(android): bump versionCode to $$NEW_CODE (v$$VERSION)" && \
+		git push; \
+	fi; \
 	TAG="$$TARGET_NAME-v$$VERSION"; \
 	echo "Création et envoi du tag $$TAG vers GitHub..."; \
 	git tag "$$TAG" && git push origin "$$TAG" && \

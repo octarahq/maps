@@ -323,28 +323,7 @@ class Api {
             }
         }
 
-        val rid = leg.route?.rid?.takeIf { it.isNotBlank() }
-        val fallbackPlatform = if (directArrPlatform == null && !isMetroOrTram && rid != null) {
-            val details = runCatching {
-                getNextDepartureDetailsOfMultipleStops(listOf(leg.toSID to rid))
-            }.getOrNull()
-            val cleanStop = leg.toSID.removePrefix("stop_point:IDFM:").removePrefix("IDFM:")
-            val cleanRid = rid.removePrefix("IDFM:")
-            val byHeadsign = details?.get(cleanStop to cleanRid)
-                ?: details?.entries?.firstOrNull { it.key.second == cleanRid }?.value
-            val headsign = leg.headsign?.trim()
-            val candidates = if (byHeadsign != null) {
-                if (!headsign.isNullOrBlank()) {
-                    byHeadsign.entries.firstOrNull { it.key.equals(headsign, ignoreCase = true) }?.value
-                        ?: byHeadsign.values.flatten()
-                } else {
-                    byHeadsign.values.flatten()
-                }
-            } else emptyList()
-            candidates.firstNotNullOfOrNull { it.platform?.trim()?.takeIf(String::isNotBlank) }
-        } else null
-
-        val livePlatform = directArrPlatform ?: fallbackPlatform
+        val livePlatform = directArrPlatform
         if (livePlatform == null && !isMetroOrTram) {
             return null
         }
@@ -407,6 +386,12 @@ class Api {
         toRef: String? = null,
         fromNearest: Boolean = false,
         toNearest: Boolean = false,
+        fromLine: String? = null,
+        toLine: String? = null,
+        fromMode: RouteType? = null,
+        toMode: RouteType? = null,
+        fromHeadsign: String? = null,
+        toHeadsign: String? = null,
         wheelchair: Boolean = false
     ): IndoorRouteResult? = withContext(Dispatchers.IO) {
         if ((fromLat == 0.0 && fromLon == 0.0) || (toLat == 0.0 && toLon == 0.0)) {
@@ -422,6 +407,12 @@ class Api {
         if (!toRef.isNullOrBlank()) params.add("to_ref=${URLEncoder.encode(toRef, "UTF-8")}")
         if (fromNearest) params.add("from_nearest=true")
         if (toNearest) params.add("to_nearest=true")
+        if (!fromLine.isNullOrBlank()) params.add("from_line=${URLEncoder.encode(fromLine, "UTF-8")}")
+        if (!toLine.isNullOrBlank()) params.add("to_line=${URLEncoder.encode(toLine, "UTF-8")}")
+        routeTypeToOsmMode(fromMode)?.let { params.add("from_mode=${URLEncoder.encode(it, "UTF-8")}") }
+        routeTypeToOsmMode(toMode)?.let { params.add("to_mode=${URLEncoder.encode(it, "UTF-8")}") }
+        if (!fromHeadsign.isNullOrBlank()) params.add("from_headsign=${URLEncoder.encode(fromHeadsign, "UTF-8")}")
+        if (!toHeadsign.isNullOrBlank()) params.add("to_headsign=${URLEncoder.encode(toHeadsign, "UTF-8")}")
         if (wheelchair) params.add("wheelchair=true")
         val url = "$BASE_URL/osm/transfer-guide?${params.joinToString("&")}"
         runCatching { fetchGET<IndoorRouteResult>(url) }.getOrNull()

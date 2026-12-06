@@ -2,6 +2,7 @@ package com.octara.maps.ui.screens.navigation
 
 import com.octara.maps.types.LegType
 import com.octara.maps.types.ParsedTrip
+import com.octara.maps.types.RouteType
 import com.octara.maps.types.TripLeg
 import com.octara.maps.ui.components.distanceToString
 import com.octara.maps.ui.components.formatTimeString
@@ -52,8 +53,14 @@ data class StopNode(
 class LegGpsTrackState {
     var lastAtStop: Int? = null
     var lastAtStopMillis: Long = 0L
+    var stoppedAtStopMillis: Long? = null
     var furthestStop: Int = 0
     var hasLeftStart: Boolean = false
+    var dwellMinDistToPrev: Float? = null
+    var dwellRefDistToNext: Float? = null
+    var lastFixLat: Double? = null
+    var lastFixLon: Double? = null
+    var lastFixMovedMillis: Long = 0L
     val visitedStops: MutableSet<Int> = mutableSetOf()
     val observedDepartures: MutableMap<Int, Long> = mutableMapOf()
     val plannedAtDeparture: MutableMap<Int, Long> = mutableMapOf()
@@ -61,8 +68,14 @@ class LegGpsTrackState {
     fun reset() {
         lastAtStop = null
         lastAtStopMillis = 0L
+        stoppedAtStopMillis = null
         furthestStop = 0
         hasLeftStart = false
+        dwellMinDistToPrev = null
+        dwellRefDistToNext = null
+        lastFixLat = null
+        lastFixLon = null
+        lastFixMovedMillis = 0L
         visitedStops.clear()
         observedDepartures.clear()
         plannedAtDeparture.clear()
@@ -201,10 +214,49 @@ internal fun legCorridorDistanceMeters(leg: TripLeg, lat: Double, lon: Double): 
     return best
 }
 
-private const val STOP_ENTER_RADIUS_M = 165f
-private const val STOP_EXIT_RADIUS_M = 195f
+private const val DEFAULT_ENTER_RADIUS_M = 55f
+private const val DEFAULT_EXIT_RADIUS_M = 80f
 private const val CORRIDOR_LOCK_RADIUS_M = 650f
+private const val LIGHT_OFFSET_MIN_MS = 90_000L
 private const val LIGHT_OFFSET_MAX_MS = 6 * 60_000L
+private const val DEFAULT_GPS_FRESH_WINDOW_MS = 25_000L
+
+private fun baseStopRadiiForRoute(routeType: RouteType?): Pair<Float, Float> = when (routeType) {
+    RouteType.TRAIN -> 165f to 200f
+    RouteType.METRO -> 110f to 140f
+    RouteType.TRAM, RouteType.CABLE_TRAM, RouteType.AERIAL_LIFT, RouteType.FUNICULAR -> 70f to 95f
+    RouteType.BUS, RouteType.FERRY, null -> DEFAULT_ENTER_RADIUS_M to DEFAULT_EXIT_RADIUS_M
+}
+
+private fun validStopDistance(a: StopNode?, b: StopNode?): Float? {
+    if (a == null || b == null) return null
+    if ((a.lat == 0.0 && a.lon == 0.0) || (b.lat == 0.0 && b.lon == 0.0)) return null
+    val d = geoDistanceMeters(a.lat, a.lon, b.lat, b.lon)
+    return d.takeIf { it > 1f }
+}
+
+private fun stopEnterRadiusMeters(nodes: List<StopNode>, idx: Int, baseEnter: Float): Float {
+    val cur = nodes.getOrNull(idx) ?: return baseEnter
+    val dPrev = validStopDistance(nodes.getOrNull(idx - 1), cur)
+    val dNext = validStopDistance(cur, nodes.getOrNull(idx + 1))
+    val minNeighbor = listOfNotNull(dPrev, dNext).minOrNull() ?: return baseEnter
+    return min(baseEnter, max(20f, minNeighbor * 0.28f))
+}
+
+private fun stopExitRadiusMeters(
+    nodes: List<StopNode>,
+    idx: Int,
+    baseExit: Float,
+    enterRadiusAtIdx: Float
+): Float {
+    val cur = nodes.getOrNull(idx) ?: return baseExit
+    val dNeighbor = validStopDistance(cur, nodes.getOrNull(idx + 1))
+        ?: validStopDistance(nodes.getOrNull(idx - 1), cur)
+        ?: return baseExit
+    val capped = min(baseExit, max(28f, dNeighbor * 0.35f))
+    val withHysteresis = max(capped, min(dNeighbor * 0.38f, enterRadiusAtIdx + 12f))
+    return min(baseExit, withHysteresis)
+}
 
 private data class GpsStopMatch(
     val stopPosition: Int,
@@ -217,14 +269,185 @@ private fun updateAndResolveTransitGps(
     nodes: List<StopNode>,
     lat: Double,
     lon: Double,
+    gpsFixMillis: Long,
     nowMillis: Long,
-    state: LegGpsTrackState
+    state: LegGpsTrackState,
+    gpsSpeedMps: Float? = null,
+    gpsAccuracyM: Float? = null,
+    motionAccelMillis: Long = 0L
 ): GpsStopMatch? {
     if (nodes.size < 2) return null
 
+    val prevLat = state.lastFixLat
+    val prevLon = state.lastFixLon
+    if (prevLat == null || prevLon == null || geoDistanceMeters(lat, lon, prevLat, prevLon) >= 12f) {
+        state.lastFixLat = lat
+        state.lastFixLon = lon
+        state.lastFixMovedMillis = nowMillis
+    }
+
+    val (baseEnter, baseExit) = baseStopRadiiForRoute(leg.route?.routeType)
+    val enterRadii = FloatArray(nodes.size) { idx -> stopEnterRadiusMeters(nodes, idx, baseEnter) }
+    val exitRadii = FloatArray(nodes.size) { idx -> stopExitRadiusMeters(nodes, idx, baseExit, enterRadii[idx]) }
+
+    fun canAnchorAtStopWithSpeed(idx: Int, distMeters: Float): Boolean {
+        if (gpsSpeedMps == null) return true
+        if (idx == 0) return gpsSpeedMps <= 6.5f || distMeters <= 35f
+        return gpsSpeedMps <= 4.5f || (distMeters <= 35f && gpsSpeedMps <= 7.0f)
+    }
+
+    fun anchorAtStop(idx: Int, dFromIdx: Float) {
+        state.visitedStops.add(idx)
+        state.lastAtStop = idx
+        state.lastAtStopMillis = nowMillis
+        state.dwellMinDistToPrev = dFromIdx
+        val nextNode = nodes.getOrNull(idx + 1)?.takeIf { it.lat != 0.0 || it.lon != 0.0 }
+        state.dwellRefDistToNext = nextNode?.let { geoDistanceMeters(lat, lon, it.lat, it.lon) }
+        val initiallyStopped = idx == 0 || gpsSpeedMps == null || gpsSpeedMps <= 2.0f
+        state.stoppedAtStopMillis = if (initiallyStopped) nowMillis else null
+    }
+
+    var minForwardStop = state.furthestStop
+    state.visitedStops.forEach { v ->
+        if (state.lastAtStop != v && v + 1 > minForwardStop) {
+            minForwardStop = v + 1
+        }
+    }
+    minForwardStop = minForwardStop.coerceIn(0, nodes.lastIndex)
+
+    val prevAt = state.lastAtStop
+    if (prevAt != null) {
+        val prevNode = nodes[prevAt]
+        val dFromPrev = geoDistanceMeters(lat, lon, prevNode.lat, prevNode.lon)
+        val nextNode = nodes.getOrNull(prevAt + 1)?.takeIf { it.lat != 0.0 || it.lon != 0.0 }
+        val dToNext = nextNode?.let { geoDistanceMeters(lat, lon, it.lat, it.lon) }
+
+        val stoppedNow = (gpsSpeedMps != null && gpsSpeedMps <= 2.0f) ||
+            (gpsSpeedMps == null && (nowMillis - state.lastAtStopMillis) >= 6_000L) ||
+            (nowMillis - state.lastAtStopMillis) >= 10_000L
+        if (state.stoppedAtStopMillis == null && stoppedNow) {
+            state.stoppedAtStopMillis = nowMillis
+            state.dwellMinDistToPrev = dFromPrev
+            if (dToNext != null) {
+                state.dwellRefDistToNext = dToNext
+            }
+        }
+
+        val minPrev = state.dwellMinDistToPrev
+        if (minPrev == null || dFromPrev <= minPrev + 5f) {
+            if (minPrev == null || dFromPrev < minPrev) {
+                state.dwellMinDistToPrev = dFromPrev
+            }
+            if (dToNext != null) {
+                state.dwellRefDistToNext = dToNext
+            }
+        }
+
+        val stoppedMs = state.stoppedAtStopMillis
+        val settledAtStop = stoppedMs != null &&
+            (prevAt == 0 || (nowMillis - state.lastAtStopMillis) >= 5_000L)
+        val minAccelTime = if (stoppedMs != null) {
+            if (prevAt == 0) state.lastAtStopMillis else stoppedMs + 1_500L
+        } else {
+            Long.MAX_VALUE
+        }
+        val recentAccel = motionAccelMillis > 0L &&
+            motionAccelMillis >= minAccelTime &&
+            (nowMillis - motionAccelMillis) in 0L..12_000L
+        val reliableGps = gpsAccuracyM == null || gpsAccuracyM <= 65f
+        val minMoveAway = when (leg.route?.routeType) {
+            RouteType.BUS, RouteType.TRAM, RouteType.FERRY, null -> 25f
+            else -> 35f
+        }
+        val movedAwayFromDwell = dFromPrev >= (state.dwellMinDistToPrev ?: dFromPrev) + minMoveAway
+        val approachGain = if (dToNext != null && state.dwellRefDistToNext != null) {
+            state.dwellRefDistToNext!! - dToNext
+        } else {
+            0f
+        }
+        val minVehicleSpeed = when (leg.route?.routeType) {
+            RouteType.BUS, RouteType.FERRY, null -> 2.4f
+            else -> 3.0f
+        }
+        val notStationaryBySpeed = gpsSpeedMps == null || gpsSpeedMps >= 1.8f
+        val gpsApproachedNext = prevAt < nodes.lastIndex &&
+            settledAtStop &&
+            reliableGps &&
+            notStationaryBySpeed &&
+            movedAwayFromDwell &&
+            (
+                (gpsSpeedMps != null && gpsSpeedMps >= minVehicleSpeed && approachGain >= 20f) ||
+                    (recentAccel && approachGain >= 30f) ||
+                    (gpsSpeedMps == null && approachGain >= 70f)
+                )
+
+        val schedDep = prevNode.depMillis
+        val isUndergroundLine = leg.route?.routeType == RouteType.METRO
+        val nearOrAfterSchedDep = schedDep == null || nowMillis >= schedDep - 4 * 60_000L
+        val gpsPinnedOrStale = (gpsFixMillis > 0L && (nowMillis - gpsFixMillis) >= 6_000L) ||
+            (gpsSpeedMps == null && state.lastFixMovedMillis > 0L && (nowMillis - state.lastFixMovedMillis) >= 6_000L)
+        val accelPinnedDeparture = isUndergroundLine &&
+            prevAt < nodes.lastIndex &&
+            settledAtStop &&
+            recentAccel &&
+            nearOrAfterSchedDep &&
+            gpsPinnedOrStale &&
+            (nowMillis - state.lastAtStopMillis) >= 3_000L
+
+        if (dFromPrev > exitRadii[prevAt] || gpsApproachedNext || accelPinnedDeparture) {
+            if (prevAt !in state.observedDepartures && (nowMillis - state.lastAtStopMillis) <= 30 * 60_000L) {
+                state.observedDepartures[prevAt] = nowMillis
+                prevNode.depMillis?.let { state.plannedAtDeparture[prevAt] = it }
+            }
+            if (prevAt == 0) {
+                state.hasLeftStart = true
+            }
+            if (prevAt + 1 > minForwardStop && prevAt < nodes.lastIndex) {
+                minForwardStop = prevAt + 1
+            }
+            if (minForwardStop > state.furthestStop) {
+                state.furthestStop = minForwardStop
+            }
+            state.lastAtStop = null
+            state.stoppedAtStopMillis = null
+            state.dwellMinDistToPrev = null
+            state.dwellRefDistToNext = null
+        } else {
+            var nextEnterIdx = -1
+            var nextEnterDist = Float.MAX_VALUE
+            for (idx in (prevAt + 1)..nodes.lastIndex) {
+                val n = nodes[idx]
+                if (n.lat != 0.0 || n.lon != 0.0) {
+                    val d = geoDistanceMeters(lat, lon, n.lat, n.lon)
+                    if (d <= enterRadii[idx] && canAnchorAtStopWithSpeed(idx, d) && d < nextEnterDist) {
+                        nextEnterDist = d
+                        nextEnterIdx = idx
+                    }
+                }
+            }
+            val anchorIdx = if (nextEnterIdx != -1 && nextEnterDist + 25f < dFromPrev) {
+                anchorAtStop(nextEnterIdx, nextEnterDist)
+                state.hasLeftStart = true
+                nextEnterIdx
+            } else {
+                state.visitedStops.add(prevAt)
+                prevAt
+            }
+            if (anchorIdx > state.furthestStop) {
+                state.furthestStop = anchorIdx
+            }
+            return GpsStopMatch(
+                stopPosition = anchorIdx,
+                isAtStop = true,
+                leftStartByGps = state.hasLeftStart
+            )
+        }
+    }
+
     var closestIdx = -1
     var closestDist = Float.MAX_VALUE
-    nodes.forEachIndexed { idx, n ->
+    for (idx in minForwardStop..nodes.lastIndex) {
+        val n = nodes[idx]
         if (n.lat != 0.0 || n.lon != 0.0) {
             val d = geoDistanceMeters(lat, lon, n.lat, n.lon)
             if (d < closestDist) {
@@ -233,39 +456,34 @@ private fun updateAndResolveTransitGps(
             }
         }
     }
-    if (closestIdx == -1) return null
 
-    val prevAt = state.lastAtStop
-    if (prevAt != null && prevAt < nodes.lastIndex) {
-        val prevNode = nodes[prevAt]
-        val dFromPrev = geoDistanceMeters(lat, lon, prevNode.lat, prevNode.lon)
-        if (dFromPrev > STOP_EXIT_RADIUS_M && (closestIdx != prevAt || dFromPrev > STOP_EXIT_RADIUS_M)) {
-            if (prevAt !in state.observedDepartures && (nowMillis - state.lastAtStopMillis) <= 30 * 60_000L) {
-                state.observedDepartures[prevAt] = nowMillis
-                prevNode.depMillis?.let { state.plannedAtDeparture[prevAt] = it }
-            }
-            if (prevAt == 0) {
+    if (closestIdx != -1 && closestDist <= enterRadii[closestIdx]) {
+        if (canAnchorAtStopWithSpeed(closestIdx, closestDist)) {
+            anchorAtStop(closestIdx, closestDist)
+            if (closestIdx > 0) {
                 state.hasLeftStart = true
             }
-            state.lastAtStop = null
+            if (closestIdx > state.furthestStop) {
+                state.furthestStop = closestIdx
+            }
+            return GpsStopMatch(
+                stopPosition = closestIdx,
+                isAtStop = true,
+                leftStartByGps = state.hasLeftStart
+            )
+        } else {
+            if (closestIdx > 0) {
+                state.hasLeftStart = true
+            }
+            if (closestIdx > state.furthestStop) {
+                state.furthestStop = closestIdx
+            }
+            return GpsStopMatch(
+                stopPosition = closestIdx,
+                isAtStop = false,
+                leftStartByGps = state.hasLeftStart
+            )
         }
-    }
-
-    if (closestDist <= STOP_ENTER_RADIUS_M) {
-        state.visitedStops.add(closestIdx)
-        state.lastAtStop = closestIdx
-        state.lastAtStopMillis = nowMillis
-        if (closestIdx > 0) {
-            state.hasLeftStart = true
-        }
-        if (closestIdx > state.furthestStop) {
-            state.furthestStop = closestIdx
-        }
-        return GpsStopMatch(
-            stopPosition = closestIdx,
-            isAtStop = true,
-            leftStartByGps = state.hasLeftStart
-        )
     }
 
     val polyMatch = matchAlongPolyline(leg.coordinates, nodes, lat, lon)
@@ -275,8 +493,20 @@ private fun updateAndResolveTransitGps(
     }
 
     val segStartIdx = segMatch.first.coerceIn(0, nodes.lastIndex - 1)
-    val nextStopPos = (segStartIdx + 1).coerceIn(1, nodes.lastIndex)
-    if (segStartIdx > 0 || closestDist > STOP_EXIT_RADIUS_M) {
+    var nextStopPos = maxOf(minForwardStop, segStartIdx + 1).coerceIn(1, nodes.lastIndex)
+    if (segStartIdx >= minForwardStop && segStartIdx !in state.visitedStops) {
+        val segNode = nodes[segStartIdx]
+        if (segNode.lat != 0.0 || segNode.lon != 0.0) {
+            val dSegNode = geoDistanceMeters(lat, lon, segNode.lat, segNode.lon)
+            if (dSegNode <= exitRadii[segStartIdx]) {
+                nextStopPos = segStartIdx
+            }
+        }
+    }
+    val closestAnyDist = nodes.minOfOrNull { n ->
+        if (n.lat != 0.0 || n.lon != 0.0) geoDistanceMeters(lat, lon, n.lat, n.lon) else Float.MAX_VALUE
+    } ?: Float.MAX_VALUE
+    if (segStartIdx > 0 || closestAnyDist > exitRadii[0] || nextStopPos > 1) {
         state.hasLeftStart = true
     }
     if (nextStopPos > state.furthestStop) {
@@ -365,7 +595,8 @@ private fun matchAlongStopSegments(
 
 internal fun computeLegScheduleOffsets(
     nodes: List<StopNode>,
-    state: LegGpsTrackState
+    state: LegGpsTrackState,
+    routeType: RouteType? = null
 ): Map<Int, Long> {
     if (state.observedDepartures.isEmpty() || nodes.size < 2) return emptyMap()
 
@@ -377,16 +608,21 @@ internal fun computeLegScheduleOffsets(
     val actualDep = state.observedDepartures[latestDepStop] ?: return emptyMap()
     val rawDelta = actualDep - plannedDep
 
-    if (abs(rawDelta) > LIGHT_OFFSET_MAX_MS) {
+    val minOffsetMs = if (routeType == RouteType.METRO) 30_000L else LIGHT_OFFSET_MIN_MS
+    if (abs(rawDelta) < minOffsetMs || abs(rawDelta) > LIGHT_OFFSET_MAX_MS) {
         return emptyMap()
     }
 
     val offsets = mutableMapOf<Int, Long>()
     var prevAdjusted = actualDep
     for (j in (latestDepStop + 1) until nodes.size) {
-        val hop = (j - latestDepStop).coerceAtMost(5)
-        val divisor = 1L shl hop
-        val rawOffset = rawDelta / divisor
+        val rawOffset = if (routeType == RouteType.METRO) {
+            rawDelta
+        } else {
+            val hop = (j - latestDepStop).coerceAtMost(5)
+            val divisor = 1L shl hop
+            rawDelta / divisor
+        }
         val baseTime = nodes[j].arrMillis ?: nodes[j].depMillis
         if (baseTime != null) {
             var adjusted = baseTime + rawOffset
@@ -468,7 +704,10 @@ fun resolveTrackedNavigationProgress(
     exitSide: String? = null,
     platformRef: String? = null,
     platformHints: Map<Int, LegPlatformHint> = emptyMap(),
-    gpsFreshWindowMs: Long = 60_000L
+    gpsFreshWindowMs: Long = DEFAULT_GPS_FRESH_WINDOW_MS,
+    gpsSpeedMps: Float? = null,
+    gpsAccuracyM: Float? = null,
+    motionAccelMillis: Long = 0L
 ): NavigationProgress {
     val legs = trip.legs
     val baseArrivalRaw = legs.lastOrNull()?.arrivalTime ?: trip.arrivalTime
@@ -581,20 +820,54 @@ fun resolveTrackedNavigationProgress(
     val baseActiveLeg = legs[activeLegIndex]
     val nodes = buildLegStopNodes(baseActiveLeg)
     val legState = tracker.stateForLeg(activeLegIndex)
+    val preOffsets = if (baseActiveLeg.type == LegType.TRANSIT) {
+        computeLegScheduleOffsets(nodes, legState, baseActiveLeg.route?.routeType)
+    } else emptyMap()
 
-    val gpsMatch = if (baseActiveLeg.type == LegType.TRANSIT && freshLocation != null) {
+    val activeAnchorStop = legState.lastAtStop
+    val anchorDepMillis = activeAnchorStop?.let { idx ->
+        nodes.getOrNull(idx)?.depMillis?.let { it + (preOffsets[idx] ?: 0L) }
+    }
+    val staleAtPunctualDeparture = baseActiveLeg.type == LegType.TRANSIT &&
+        baseActiveLeg.route?.routeType == RouteType.METRO &&
+        activeAnchorStop != null &&
+        activeAnchorStop < nodes.lastIndex &&
+        anchorDepMillis != null &&
+        nowMillis >= anchorDepMillis + 8_000L &&
+        gpsFixMillis > 0L &&
+        (nowMillis - gpsFixMillis) >= 10_000L
+
+    if (staleAtPunctualDeparture) {
+        legState.visitedStops.add(activeAnchorStop)
+        if (activeAnchorStop == 0) {
+            legState.hasLeftStart = true
+        }
+        if (activeAnchorStop + 1 > legState.furthestStop) {
+            legState.furthestStop = activeAnchorStop + 1
+        }
+        legState.lastAtStop = null
+        legState.stoppedAtStopMillis = null
+        legState.dwellMinDistToPrev = null
+        legState.dwellRefDistToNext = null
+    }
+
+    val gpsMatch = if (baseActiveLeg.type == LegType.TRANSIT && freshLocation != null && !staleAtPunctualDeparture) {
         updateAndResolveTransitGps(
             leg = baseActiveLeg,
             nodes = nodes,
             lat = freshLocation.first.toDouble(),
             lon = freshLocation.second.toDouble(),
+            gpsFixMillis = gpsFixMillis,
             nowMillis = nowMillis,
-            state = legState
+            state = legState,
+            gpsSpeedMps = gpsSpeedMps,
+            gpsAccuracyM = gpsAccuracyM,
+            motionAccelMillis = motionAccelMillis
         )
     } else null
 
     val stopOffsets = if (baseActiveLeg.type == LegType.TRANSIT) {
-        computeLegScheduleOffsets(nodes, legState)
+        computeLegScheduleOffsets(nodes, legState, baseActiveLeg.route?.routeType)
     } else emptyMap()
 
     val adjustedLegs = legs.mapIndexed { idx, leg ->
@@ -616,7 +889,7 @@ fun resolveTrackedNavigationProgress(
         } else {
 
             when {
-                depMillis != null && nowMillis < depMillis -> 0 to true
+                depMillis != null && nowMillis < depMillis && !legState.hasLeftStart && legState.furthestStop == 0 -> 0 to true
                 arrMillis != null && nowMillis >= arrMillis -> adjustedNodes.lastIndex to true
                 else -> {
                     val intermediateCount = activeLeg.intermediateStops.orEmpty().size
@@ -628,10 +901,13 @@ fun resolveTrackedNavigationProgress(
                     if (nextIdx == null) {
                         adjustedNodes.lastIndex to false
                     } else {
-                        val node = adjustedNodes[nextIdx]
-                        val dwelling = node.arrMillis != null && node.depMillis != null &&
-                            nowMillis >= node.arrMillis && nowMillis <= node.depMillis
-                        nextIdx to dwelling
+                        val clampedIdx = maxOf(nextIdx, legState.furthestStop).coerceIn(0, adjustedNodes.lastIndex)
+                        val node = adjustedNodes[clampedIdx]
+                        val dwelling = legState.lastAtStop == clampedIdx || (
+                            node.arrMillis != null && node.depMillis != null &&
+                                nowMillis >= node.arrMillis && nowMillis <= node.depMillis
+                            )
+                        clampedIdx to dwelling
                     }
                 }
             }
@@ -688,7 +964,13 @@ fun resolveTrackedNavigationProgress(
     val (title, subtitle) = when (activeLeg.type) {
         LegType.WALK -> {
             val nextTransit = adjustedLegs.drop(activeLegIndex + 1).firstOrNull { it.type == LegType.TRANSIT }
-            val t = "Marchez ${distanceToString(activeLeg.distanceKm)} vers ${activeLeg.toStopName}"
+            val destLabel = activeLeg.toStopName.takeIf { it.isNotBlank() }
+                ?: nextTransit?.fromStopName?.takeIf { it.isNotBlank() }
+            val t = if (destLabel != null) {
+                "Marchez ${distanceToString(activeLeg.distanceKm)} vers $destLabel"
+            } else {
+                "Marchez ${distanceToString(activeLeg.distanceKm)} jusqu'à destination"
+            }
             val sub = if (nextTransit != null) {
                 val depStr = formatTimeString(nextTransit.departureTime)
                 val platform = nextTransit.departurePlatform?.takeIf { it.isNotBlank() }?.let { "Quai $it" }

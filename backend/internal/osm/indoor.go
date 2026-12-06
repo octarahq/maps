@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/gob"
 	"fmt"
+	"log"
 	"math"
 	"os"
 	"path/filepath"
@@ -75,18 +76,21 @@ var (
 
 func EnsureIndoorLoaded() {
 	indoorOnce.Do(func() {
-		if g, err := loadIndoorCache(defaultIndoorCachePath); err == nil && len(g.Nodes) > 0 {
+		cachePath := resolveOSMDataPath(defaultIndoorCachePath)
+		if g, err := loadIndoorCache(cachePath); err == nil && len(g.Nodes) > 0 {
 			indoorGraph = g
 			buildIndoorGrid(g)
 			return
 		}
-		g, err := parsePBFIndoorGraph(defaultPBFPath)
+		pbfPath := resolveOSMDataPath(defaultPBFPath)
+		g, err := parsePBFIndoorGraph(pbfPath)
 		if err != nil {
+			log.Printf("[osm] indoor routing disabled: failed to load %s or %s: %v", cachePath, pbfPath, err)
 			indoorGraph = &IndoorGraph{}
 			indoorGrid = make(map[gridKey][]int32)
 			return
 		}
-		_ = saveIndoorCache(defaultIndoorCachePath, g)
+		_ = saveIndoorCache(cachePath, g)
 		indoorGraph = g
 		buildIndoorGrid(g)
 		runtime.GC()
