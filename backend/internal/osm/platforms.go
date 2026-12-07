@@ -3,6 +3,7 @@ package osm
 import (
 	"context"
 	"encoding/gob"
+	"io"
 	"log"
 	"math"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"time"
 
 	"maps/backend/internal/utils"
 
@@ -114,14 +116,48 @@ func resolveOSMDataPath(relPath string) string {
 	return relPath
 }
 
+func openPBFWithProgress(path, label string) (*os.File, io.Reader, *utils.ProgressBar, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	var size int64
+	if fi, err := f.Stat(); err == nil {
+		size = fi.Size()
+	}
+	bar := utils.NewProgressBar(label, size, utils.ProgressUnitBytes)
+	return f, &utils.ProgressReader{R: f, Bar: bar}, bar, nil
+}
+
+func cleanupStaleCaches(cachePath, pattern string) {
+	dir := filepath.Dir(cachePath)
+	base := filepath.Base(cachePath)
+	matches, err := filepath.Glob(filepath.Join(dir, pattern))
+	if err != nil {
+		return
+	}
+	for _, m := range matches {
+		if filepath.Base(m) != base {
+			_ = os.Remove(m)
+		}
+	}
+}
+
 func EnsureLoaded() {
 	loadOnce.Do(func() {
+		t0 := time.Now()
 		cachePath := resolveOSMDataPath(defaultCachePath)
 		if loaded, err := loadFromCache(cachePath); err == nil && len(loaded.Platforms) > 0 {
 			buildGrid(loaded)
+			runtime.GC()
+			debug.FreeOSMemory()
+			log.Printf("[osm] Platforms cache loaded (%d platforms, %d stops, %d tracks) in %s",
+				len(loaded.Platforms), len(loaded.StopPositions), len(loaded.TrackSegs),
+				time.Since(t0).Round(10*time.Millisecond))
 			return
 		}
 		pbfPath := resolveOSMDataPath(defaultPBFPath)
+		log.Printf("[osm] Platforms cache miss -> parsing %s...", pbfPath)
 		data, err := parsePBFPlatforms(pbfPath)
 		if err != nil {
 			log.Printf("[osm] platforms disabled: failed to load %s or %s: %v", cachePath, pbfPath, err)
@@ -130,8 +166,15 @@ func EnsureLoaded() {
 			trackSegGrid = make(map[gridKey][]TrackSeg)
 			return
 		}
-		_ = saveToCache(cachePath, data)
+		if err := saveToCache(cachePath, data); err == nil {
+			cleanupStaleCaches(cachePath, "osm_platforms*.gob")
+		}
 		buildGrid(data)
+		runtime.GC()
+		debug.FreeOSMemory()
+		log.Printf("[osm] Platforms parsed & cached (%d platforms, %d stops, %d tracks) in %s",
+			len(data.Platforms), len(data.StopPositions), len(data.TrackSegs),
+			time.Since(t0).Round(10*time.Millisecond))
 	})
 }
 
@@ -180,10 +223,16 @@ func loadFromCache(path string) (PlatformData, error) {
 		return PlatformData{}, err
 	}
 	defer f.Close()
+	var size int64
+	if fi, err := f.Stat(); err == nil {
+		size = fi.Size()
+	}
+	bar := utils.NewProgressBar("load osm platforms cache", size, utils.ProgressUnitBytes)
 	var data PlatformData
-	if err := gob.NewDecoder(f).Decode(&data); err != nil {
+	if err := gob.NewDecoder(&utils.ProgressReader{R: f, Bar: bar}).Decode(&data); err != nil {
 		return PlatformData{}, err
 	}
+	bar.Finish()
 	return data, nil
 }
 
@@ -243,11 +292,11 @@ func parsePBFPlatforms(path string) (PlatformData, error) {
 	var rawRoutes []rawRoute
 	var platforms []Platform
 
-	f1, err := os.Open(path)
+	f1, r1, bar1, err := openPBFWithProgress(path, "osm platforms 1/3")
 	if err != nil {
 		return PlatformData{}, err
 	}
-	scanner1 := osmpbf.New(context.Background(), f1, 4)
+	scanner1 := osmpbf.New(context.Background(), r1, 2)
 	for scanner1.Scan() {
 		switch o := scanner1.Object().(type) {
 		case *osm.Node:
@@ -341,17 +390,18 @@ func parsePBFPlatforms(path string) (PlatformData, error) {
 	}
 	err1 := scanner1.Err()
 	scanner1.Close()
+	bar1.Finish()
 	f1.Close()
 	if err1 != nil {
 		return PlatformData{}, err1
 	}
 
 	if len(wayNodesByID) > 0 {
-		fW, err := os.Open(path)
+		fW, rW, barW, err := openPBFWithProgress(path, "osm platforms 2/3")
 		if err != nil {
 			return PlatformData{}, err
 		}
-		scannerW := osmpbf.New(context.Background(), fW, 4)
+		scannerW := osmpbf.New(context.Background(), rW, 2)
 		for scannerW.Scan() {
 			if w, ok := scannerW.Object().(*osm.Way); ok {
 				if _, needed := wayNodesByID[w.ID]; needed && len(w.Nodes) > 0 {
@@ -366,6 +416,7 @@ func parsePBFPlatforms(path string) (PlatformData, error) {
 		}
 		errW := scannerW.Err()
 		scannerW.Close()
+		barW.Finish()
 		fW.Close()
 		if errW != nil {
 			return PlatformData{}, errW
@@ -374,11 +425,11 @@ func parsePBFPlatforms(path string) (PlatformData, error) {
 
 	nodeCoords := make(map[osm.NodeID][2]float32, len(neededNodes))
 	if len(neededNodes) > 0 {
-		f2, err := os.Open(path)
+		f2, r2, bar2, err := openPBFWithProgress(path, "osm platforms 3/3")
 		if err != nil {
 			return PlatformData{}, err
 		}
-		scanner2 := osmpbf.New(context.Background(), f2, 4)
+		scanner2 := osmpbf.New(context.Background(), r2, 2)
 		for scanner2.Scan() {
 			if n, ok := scanner2.Object().(*osm.Node); ok {
 				if _, needed := neededNodes[n.ID]; needed {
@@ -388,6 +439,7 @@ func parsePBFPlatforms(path string) (PlatformData, error) {
 		}
 		err2 := scanner2.Err()
 		scanner2.Close()
+		bar2.Finish()
 		f2.Close()
 		if err2 != nil {
 			return PlatformData{}, err2

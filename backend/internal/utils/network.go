@@ -1,9 +1,14 @@
 package utils
 
 import (
+	"bufio"
+	"bytes"
 	"cmp"
+	"compress/gzip"
+	"encoding/binary"
 	"encoding/gob"
 	"fmt"
+	"io"
 	"os"
 	"slices"
 	"strings"
@@ -11,7 +16,152 @@ import (
 	"maps/backend/internal/types"
 )
 
+const (
+	networkV2Magic = "OMAPNET2"
+	extraV2Magic   = "OMAPEXT2"
+)
+
+type CompactStopTime struct {
+	TripIdx int32
+	StopIdx int32
+	ATime   uint32
+	DTime   uint32
+	Seq     uint16
+}
+
+type networkV2Header struct {
+	Stops            []types.Stop
+	Routes           []types.Route
+	Trips            []types.Trip
+	Transfers        []types.Transfer
+	ParentsStations  []types.ParentsStation
+	PositionsInTrain []types.PositionInTrain
+	ExtraIDs         []string
+	StopTimesCount   uint32
+}
+
+type extraV2Payload struct {
+	Calendars     []types.Calendar
+	CalendarDates []types.CalendarDate
+	BikeParkings  []types.BikeParking
+	ShapeIDs      []string
+	ShapeCounts   []uint32
+	ShapePoints   [][2]float64
+}
+
+func resolveCompactID(idx int32, primary []string, extra []string) string {
+	if idx >= 0 && int(idx) < len(primary) {
+		return primary[idx]
+	}
+	if idx < 0 {
+		ei := int(-idx - 1)
+		if ei >= 0 && ei < len(extra) {
+			return extra[ei]
+		}
+	}
+	return ""
+}
+
+func SaveNetworkCompact(w io.Writer, net *types.Network, stopTimes []CompactStopTime, extraIDs []string, enriched bool) error {
+	if _, err := io.WriteString(w, networkV2Magic); err != nil {
+		return err
+	}
+	var flags [1]byte
+	if enriched {
+		flags[0] = 1
+	}
+	if _, err := w.Write(flags[:]); err != nil {
+		return err
+	}
+
+	gw, err := gzip.NewWriterLevel(w, gzip.BestSpeed)
+	if err != nil {
+		return err
+	}
+	hdr := networkV2Header{
+		Stops:            net.Stops,
+		Routes:           net.Routes,
+		Trips:            net.Trips,
+		Transfers:        net.Transfers,
+		ParentsStations:  net.ParentsStations,
+		PositionsInTrain: net.PositionsInTrain,
+		ExtraIDs:         extraIDs,
+		StopTimesCount:   uint32(len(stopTimes)),
+	}
+	var hdrBuf bytes.Buffer
+	if err := gob.NewEncoder(&hdrBuf).Encode(&hdr); err != nil {
+		_ = gw.Close()
+		return err
+	}
+	var lenBuf [4]byte
+	binary.LittleEndian.PutUint32(lenBuf[:], uint32(hdrBuf.Len()))
+	if _, err := gw.Write(lenBuf[:]); err != nil {
+		_ = gw.Close()
+		return err
+	}
+	if _, err := gw.Write(hdrBuf.Bytes()); err != nil {
+		_ = gw.Close()
+		return err
+	}
+	hdrBuf.Reset()
+
+	const recSize = 18
+	const batchRows = 4096
+	buf := make([]byte, 0, batchRows*recSize)
+	for _, st := range stopTimes {
+		var rec [recSize]byte
+		binary.LittleEndian.PutUint32(rec[0:4], uint32(st.TripIdx))
+		binary.LittleEndian.PutUint32(rec[4:8], uint32(st.StopIdx))
+		binary.LittleEndian.PutUint32(rec[8:12], st.ATime)
+		binary.LittleEndian.PutUint32(rec[12:16], st.DTime)
+		binary.LittleEndian.PutUint16(rec[16:18], st.Seq)
+		buf = append(buf, rec[:]...)
+		if len(buf) >= batchRows*recSize {
+			if _, err := gw.Write(buf); err != nil {
+				_ = gw.Close()
+				return err
+			}
+			buf = buf[:0]
+		}
+	}
+	if len(buf) > 0 {
+		if _, err := gw.Write(buf); err != nil {
+			_ = gw.Close()
+			return err
+		}
+	}
+	return gw.Close()
+}
+
+func SaveExtraCompact(w io.Writer, calendars []types.Calendar, calendarDates []types.CalendarDate, bikeParkings []types.BikeParking, shapeIDs []string, shapeCounts []uint32, shapePoints [][2]float64) error {
+	if _, err := io.WriteString(w, extraV2Magic); err != nil {
+		return err
+	}
+	gw, err := gzip.NewWriterLevel(w, gzip.BestSpeed)
+	if err != nil {
+		return err
+	}
+	payload := extraV2Payload{
+		Calendars:     calendars,
+		CalendarDates: calendarDates,
+		BikeParkings:  bikeParkings,
+		ShapeIDs:      shapeIDs,
+		ShapeCounts:   shapeCounts,
+		ShapePoints:   shapePoints,
+	}
+	if err := gob.NewEncoder(gw).Encode(&payload); err != nil {
+		_ = gw.Close()
+		return err
+	}
+	return gw.Close()
+}
+
 func LoadNetwork(path ...string) (*types.Network, error) {
+	net, _, err := LoadNetworkWithProgress(nil, path...)
+	return net, err
+}
+
+func LoadNetworkWithProgress(bar *ProgressBar, path ...string) (*types.Network, bool, error) {
 	filePath := "data/processed/network.bin"
 	if len(path) > 0 && path[0] != "" {
 		filePath = path[0]
@@ -19,21 +169,154 @@ func LoadNetwork(path ...string) (*types.Network, error) {
 
 	file, err := os.Open(filePath)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer file.Close()
 
+	var fileSize int64
+	if fi, err := file.Stat(); err == nil {
+		fileSize = fi.Size()
+		if bar != nil && fileSize > 0 {
+			bar.SetTotal(fileSize)
+		}
+	}
+
+	var magic [8]byte
+	if _, err := io.ReadFull(file, magic[:]); err != nil {
+		return nil, false, err
+	}
+
+	if string(magic[:]) == networkV2Magic {
+		var flags [1]byte
+		if _, err := io.ReadFull(file, flags[:]); err != nil {
+			return nil, false, err
+		}
+		if bar != nil {
+			bar.Add(9)
+		}
+		enriched := flags[0]&1 != 0
+
+		var r io.Reader = file
+		if bar != nil {
+			r = &ProgressReader{R: file, Bar: bar}
+		}
+		br := bufio.NewReaderSize(r, 256*1024)
+		gz, err := gzip.NewReader(br)
+		if err != nil {
+			return nil, false, err
+		}
+		defer gz.Close()
+
+		var lenBuf [4]byte
+		if _, err := io.ReadFull(gz, lenBuf[:]); err != nil {
+			return nil, false, err
+		}
+		hdrLen := int64(binary.LittleEndian.Uint32(lenBuf[:]))
+
+		var hdr networkV2Header
+		if err := gob.NewDecoder(io.LimitReader(gz, hdrLen)).Decode(&hdr); err != nil {
+			return nil, false, err
+		}
+
+		tripIDs := make([]string, len(hdr.Trips))
+		for i := range hdr.Trips {
+			tripIDs[i] = hdr.Trips[i].TID
+		}
+		stopIDs := make([]string, len(hdr.Stops))
+		for i := range hdr.Stops {
+			stopIDs[i] = hdr.Stops[i].SID
+		}
+
+		stopTimes := make([]types.StopTime, hdr.StopTimesCount)
+		const recSize = 18
+		const batchRows = 4096
+		buf := make([]byte, batchRows*recSize)
+		remaining := int(hdr.StopTimesCount)
+		outIdx := 0
+		for remaining > 0 {
+			nRows := min(remaining, batchRows)
+			chunk := buf[:nRows*recSize]
+			if _, err := io.ReadFull(gz, chunk); err != nil {
+				return nil, false, err
+			}
+			for j := 0; j < nRows; j++ {
+				off := j * recSize
+				tIdx := int32(binary.LittleEndian.Uint32(chunk[off : off+4]))
+				sIdx := int32(binary.LittleEndian.Uint32(chunk[off+4 : off+8]))
+				stopTimes[outIdx] = types.StopTime{
+					TID:   resolveCompactID(tIdx, tripIDs, hdr.ExtraIDs),
+					SId:   resolveCompactID(sIdx, stopIDs, hdr.ExtraIDs),
+					ATime: types.GTFSTime(binary.LittleEndian.Uint32(chunk[off+8 : off+12])),
+					DTime: types.GTFSTime(binary.LittleEndian.Uint32(chunk[off+12 : off+16])),
+					Seq:   binary.LittleEndian.Uint16(chunk[off+16 : off+18]),
+				}
+				outIdx++
+			}
+			remaining -= nRows
+		}
+		if bar != nil {
+			bar.Finish()
+		}
+
+		return &types.Network{
+			Stops:            hdr.Stops,
+			Routes:           hdr.Routes,
+			Trips:            hdr.Trips,
+			StopTimes:        stopTimes,
+			Transfers:        hdr.Transfers,
+			ParentsStations:  hdr.ParentsStations,
+			PositionsInTrain: hdr.PositionsInTrain,
+		}, enriched, nil
+	}
+
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return nil, false, err
+	}
+	var r io.Reader = file
+	if bar != nil {
+		r = &ProgressReader{R: file, Bar: bar}
+	}
+	br := bufio.NewReaderSize(r, 256*1024)
+
 	var net types.Network
-	if fi, err := file.Stat(); err == nil && fi.Size() > 100<<20 {
-		net.StopTimes = make([]types.StopTime, 0, int(fi.Size()/65))
+	if fileSize > 100<<20 {
+		net.StopTimes = make([]types.StopTime, 0, int(fileSize/65))
 	}
-	if err := gob.NewDecoder(file).Decode(&net); err != nil {
-		return nil, err
+	if err := gob.NewDecoder(br).Decode(&net); err != nil {
+		return nil, false, err
 	}
-	return &net, nil
+	if bar != nil {
+		bar.Finish()
+	}
+	return &net, false, nil
 }
 
 func LoadExtra(path ...string) (*types.ExtraData, error) {
+	extra, shapeIDs, shapeCounts, shapePoints, err := LoadExtraFast(nil, path...)
+	if err != nil {
+		return nil, err
+	}
+	if len(shapeIDs) > 0 && len(extra.Shapes) == 0 {
+		extra.Shapes = make([]types.ShapePoint, 0, len(shapePoints))
+		offset := 0
+		for i, sid := range shapeIDs {
+			cnt := int(shapeCounts[i])
+			for j := 0; j < cnt && offset+j < len(shapePoints); j++ {
+				pt := shapePoints[offset+j]
+				extra.Shapes = append(extra.Shapes, types.ShapePoint{
+					ShapeID: sid,
+					Lat:     pt[0],
+					Lon:     pt[1],
+					Seq:     uint32(j),
+				})
+			}
+			offset += cnt
+		}
+	}
+	return extra, nil
+}
+
+func LoadExtraFast(bar *ProgressBar, path ...string) (*types.ExtraData, []string, []uint32, [][2]float64, error) {
 	filePath := "data/processed/extra.bin"
 	if len(path) > 0 && path[0] != "" {
 		filePath = path[0]
@@ -41,15 +324,66 @@ func LoadExtra(path ...string) (*types.ExtraData, error) {
 
 	file, err := os.Open(filePath)
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, nil, err
 	}
 	defer file.Close()
 
-	var extra types.ExtraData
-	if err := gob.NewDecoder(file).Decode(&extra); err != nil {
-		return nil, err
+	if fi, err := file.Stat(); err == nil && bar != nil && fi.Size() > 0 {
+		bar.SetTotal(fi.Size())
 	}
-	return &extra, nil
+
+	var magic [8]byte
+	if _, err := io.ReadFull(file, magic[:]); err != nil {
+		return nil, nil, nil, nil, err
+	}
+
+	if string(magic[:]) == extraV2Magic {
+		if bar != nil {
+			bar.Add(8)
+		}
+		var r io.Reader = file
+		if bar != nil {
+			r = &ProgressReader{R: file, Bar: bar}
+		}
+		br := bufio.NewReaderSize(r, 256*1024)
+		gz, err := gzip.NewReader(br)
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
+		defer gz.Close()
+
+		var payload extraV2Payload
+		if err := gob.NewDecoder(gz).Decode(&payload); err != nil {
+			return nil, nil, nil, nil, err
+		}
+		if bar != nil {
+			bar.Finish()
+		}
+		extra := &types.ExtraData{
+			Calendars:     payload.Calendars,
+			CalendarDates: payload.CalendarDates,
+			BikeParkings:  payload.BikeParkings,
+		}
+		return extra, payload.ShapeIDs, payload.ShapeCounts, payload.ShapePoints, nil
+	}
+
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return nil, nil, nil, nil, err
+	}
+	var r io.Reader = file
+	if bar != nil {
+		r = &ProgressReader{R: file, Bar: bar}
+	}
+	br := bufio.NewReaderSize(r, 256*1024)
+
+	var extra types.ExtraData
+	if err := gob.NewDecoder(br).Decode(&extra); err != nil {
+		return nil, nil, nil, nil, err
+	}
+	if bar != nil {
+		bar.Finish()
+	}
+	return &extra, nil, nil, nil, nil
 }
 
 func IndexStopsByID(stops []types.Stop) map[string]types.Stop {
@@ -115,6 +449,30 @@ func IndexPositionInTrainsByTripKey(positionInTrain []types.PositionInTrain) map
 }
 
 func EnrichParentsStations(net *types.Network) {
+	enrichParentsStationsWithIter(net, func(yield func(tid, sid string)) {
+		for _, st := range net.StopTimes {
+			yield(st.TID, st.SId)
+		}
+	})
+}
+
+func EnrichParentsStationsCompact(net *types.Network, stopTimes []CompactStopTime, extraIDs []string) {
+	tripIDs := make([]string, len(net.Trips))
+	for i := range net.Trips {
+		tripIDs[i] = net.Trips[i].TID
+	}
+	stopIDs := make([]string, len(net.Stops))
+	for i := range net.Stops {
+		stopIDs[i] = net.Stops[i].SID
+	}
+	enrichParentsStationsWithIter(net, func(yield func(tid, sid string)) {
+		for _, st := range stopTimes {
+			yield(resolveCompactID(st.TripIdx, tripIDs, extraIDs), resolveCompactID(st.StopIdx, stopIDs, extraIDs))
+		}
+	})
+}
+
+func enrichParentsStationsWithIter(net *types.Network, iterStopTimes func(yield func(tid, sid string))) {
 	if len(net.ParentsStations) == 0 {
 		return
 	}
@@ -143,14 +501,14 @@ func EnrichParentsStations(net *types.Network) {
 	}
 
 	parentRouteIDs := make(map[string]map[string]struct{}, len(net.ParentsStations))
-	for _, st := range net.StopTimes {
-		pID, ok := stopIDToParentID[st.SId]
+	iterStopTimes(func(tid, sid string) {
+		pID, ok := stopIDToParentID[sid]
 		if !ok {
-			continue
+			return
 		}
-		rID := tripToRoute[st.TID]
+		rID := tripToRoute[tid]
 		if rID == "" {
-			continue
+			return
 		}
 		routesSet := parentRouteIDs[pID]
 		if routesSet == nil {
@@ -158,7 +516,7 @@ func EnrichParentsStations(net *types.Network) {
 			parentRouteIDs[pID] = routesSet
 		}
 		routesSet[rID] = struct{}{}
-	}
+	})
 
 	routesByID := IndexRoutesByID(net.Routes)
 
@@ -405,7 +763,33 @@ func EnrichTripsHeadsignWithTerminus(net *types.Network) {
 	if len(net.Trips) == 0 || len(net.StopTimes) == 0 {
 		return
 	}
+	enrichTripsHeadsignWithIter(net, func(yield func(tid, sid string, seq uint16)) {
+		for _, st := range net.StopTimes {
+			yield(st.TID, st.SId, st.Seq)
+		}
+	})
+}
 
+func EnrichTripsHeadsignCompact(net *types.Network, stopTimes []CompactStopTime, extraIDs []string) {
+	if len(net.Trips) == 0 || len(stopTimes) == 0 {
+		return
+	}
+	tripIDs := make([]string, len(net.Trips))
+	for i := range net.Trips {
+		tripIDs[i] = net.Trips[i].TID
+	}
+	stopIDs := make([]string, len(net.Stops))
+	for i := range net.Stops {
+		stopIDs[i] = net.Stops[i].SID
+	}
+	enrichTripsHeadsignWithIter(net, func(yield func(tid, sid string, seq uint16)) {
+		for _, st := range stopTimes {
+			yield(resolveCompactID(st.TripIdx, tripIDs, extraIDs), resolveCompactID(st.StopIdx, stopIDs, extraIDs), st.Seq)
+		}
+	})
+}
+
+func enrichTripsHeadsignWithIter(net *types.Network, iterStopTimes func(yield func(tid, sid string, seq uint16))) {
 	stopIdxByID := make(map[string]int32, len(net.Stops)*2)
 	for i, s := range net.Stops {
 		idx := int32(i + 1)
@@ -428,16 +812,16 @@ func EnrichTripsHeadsignWithTerminus(net *types.Network) {
 	}
 
 	best := make([]uint64, len(net.Trips))
-	for _, st := range net.StopTimes {
-		tIdx, ok := tripIdxByID[st.TID]
+	iterStopTimes(func(tid, sid string, seq uint16) {
+		tIdx, ok := tripIdxByID[tid]
 		if !ok {
-			continue
+			return
 		}
-		seqKey := uint64(st.Seq) + 1
+		seqKey := uint64(seq) + 1
 		if seqKey >= (best[tIdx] >> 32) {
-			best[tIdx] = (seqKey << 32) | uint64(stopIdxByID[st.SId])
+			best[tIdx] = (seqKey << 32) | uint64(stopIdxByID[sid])
 		}
-	}
+	})
 
 	for i := range net.Trips {
 		if b := best[i]; b != 0 {

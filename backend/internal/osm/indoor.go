@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"maps/backend/internal/utils"
 
@@ -76,13 +77,19 @@ var (
 
 func EnsureIndoorLoaded() {
 	indoorOnce.Do(func() {
+		t0 := time.Now()
 		cachePath := resolveOSMDataPath(defaultIndoorCachePath)
 		if g, err := loadIndoorCache(cachePath); err == nil && len(g.Nodes) > 0 {
 			indoorGraph = g
 			buildIndoorGrid(g)
+			runtime.GC()
+			debug.FreeOSMemory()
+			log.Printf("[osm] Indoor graph cache loaded (%d nodes) in %s",
+				len(g.Nodes), time.Since(t0).Round(10*time.Millisecond))
 			return
 		}
 		pbfPath := resolveOSMDataPath(defaultPBFPath)
+		log.Printf("[osm] Indoor cache miss -> parsing %s...", pbfPath)
 		g, err := parsePBFIndoorGraph(pbfPath)
 		if err != nil {
 			log.Printf("[osm] indoor routing disabled: failed to load %s or %s: %v", cachePath, pbfPath, err)
@@ -90,11 +97,15 @@ func EnsureIndoorLoaded() {
 			indoorGrid = make(map[gridKey][]int32)
 			return
 		}
-		_ = saveIndoorCache(cachePath, g)
+		if err := saveIndoorCache(cachePath, g); err == nil {
+			cleanupStaleCaches(cachePath, "osm_indoor*.gob")
+		}
 		indoorGraph = g
 		buildIndoorGrid(g)
 		runtime.GC()
 		debug.FreeOSMemory()
+		log.Printf("[osm] Indoor graph parsed & cached (%d nodes) in %s",
+			len(g.Nodes), time.Since(t0).Round(10*time.Millisecond))
 	})
 }
 
@@ -116,10 +127,16 @@ func loadIndoorCache(path string) (*IndoorGraph, error) {
 		return nil, err
 	}
 	defer f.Close()
+	var size int64
+	if fi, err := f.Stat(); err == nil {
+		size = fi.Size()
+	}
+	bar := utils.NewProgressBar("load osm indoor cache", size, utils.ProgressUnitBytes)
 	var g IndoorGraph
-	if err := gob.NewDecoder(f).Decode(&g); err != nil {
+	if err := gob.NewDecoder(&utils.ProgressReader{R: f, Bar: bar}).Decode(&g); err != nil {
 		return nil, err
 	}
+	bar.Finish()
 	return &g, nil
 }
 
@@ -156,11 +173,11 @@ func parsePBFIndoorGraph(path string) (*IndoorGraph, error) {
 	var ways []rawIndoorWay
 	var specialNodes []osm.NodeID
 
-	f1, err := os.Open(path)
+	f1, r1, bar1, err := openPBFWithProgress(path, "osm indoor 1/2")
 	if err != nil {
 		return nil, err
 	}
-	s1 := osmpbf.New(context.Background(), f1, 4)
+	s1 := osmpbf.New(context.Background(), r1, 2)
 	for s1.Scan() {
 		switch o := s1.Object().(type) {
 		case *osm.Node:
@@ -189,6 +206,7 @@ func parsePBFIndoorGraph(path string) (*IndoorGraph, error) {
 	}
 	err1 := s1.Err()
 	s1.Close()
+	bar1.Finish()
 	f1.Close()
 	if err1 != nil {
 		return nil, err1
@@ -196,11 +214,11 @@ func parsePBFIndoorGraph(path string) (*IndoorGraph, error) {
 
 	nodeMeta := make(map[osm.NodeID]rawIndoorNodeMeta, len(neededNodes))
 	if len(neededNodes) > 0 {
-		f2, err := os.Open(path)
+		f2, r2, bar2, err := openPBFWithProgress(path, "osm indoor 2/2")
 		if err != nil {
 			return nil, err
 		}
-		s2 := osmpbf.New(context.Background(), f2, 4)
+		s2 := osmpbf.New(context.Background(), r2, 2)
 		for s2.Scan() {
 			if n, ok := s2.Object().(*osm.Node); ok {
 				if _, needed := neededNodes[n.ID]; needed {
@@ -216,6 +234,7 @@ func parsePBFIndoorGraph(path string) (*IndoorGraph, error) {
 		}
 		err2 := s2.Err()
 		s2.Close()
+		bar2.Finish()
 		f2.Close()
 		if err2 != nil {
 			return nil, err2
@@ -310,7 +329,11 @@ func parsePBFIndoorGraph(path string) (*IndoorGraph, error) {
 		}
 		tempGrid[k] = append(tempGrid[k], int32(i))
 	}
+	linkBar := utils.NewProgressBar("osm indoor links", int64(len(g.Nodes)), utils.ProgressUnitItems)
 	for i, n := range g.Nodes {
+		if i%4096 == 0 {
+			linkBar.Set(int64(i))
+		}
 		cLat := int(math.Floor(float64(n.Lat) * 1000))
 		cLon := int(math.Floor(float64(n.Lon) * 1000))
 		for dLat := -1; dLat <= 1; dLat++ {
@@ -339,12 +362,15 @@ func parsePBFIndoorGraph(path string) (*IndoorGraph, error) {
 			}
 		}
 	}
+	linkBar.Finish()
 
 	ways = nil
 	nodeMeta = nil
 	osmToIdx = nil
 	specialNodes = nil
 	tempGrid = nil
+	runtime.GC()
+	debug.FreeOSMemory()
 
 	return g, nil
 }

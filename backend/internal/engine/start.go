@@ -1,12 +1,11 @@
 package engine
 
 import (
+	"fmt"
 	"log"
-	"os"
 	"runtime"
 	"runtime/debug"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -44,41 +43,26 @@ type Engine struct {
 	StopTimesCount      int
 }
 
-func readProcMemMiB(field string) int64 {
-	b, err := os.ReadFile("/proc/self/status")
-	if err != nil {
-		return -1
-	}
-	for _, line := range strings.Split(string(b), "\n") {
-		if strings.HasPrefix(line, field+":") {
-			fields := strings.Fields(line)
-			if len(fields) >= 2 {
-				kb, err := strconv.ParseInt(fields[1], 10, 64)
-				if err == nil {
-					return kb / 1024
-				}
-			}
-		}
-	}
-	return -1
-}
-
 func logStartupPhase(phase string, since time.Time) {
-	var ms runtime.MemStats
-	runtime.ReadMemStats(&ms)
-	log.Printf("[startup] %s (%s) | HeapAlloc=%d MiB Sys=%d MiB | VmRSS=%d MiB VmHWM=%d MiB",
-		phase, time.Since(since).Round(time.Millisecond),
-		ms.HeapAlloc/(1024*1024), ms.Sys/(1024*1024),
-		readProcMemMiB("VmRSS"), readProcMemMiB("VmHWM"))
+	log.Printf("[startup] %s (%s) | %s",
+		phase, time.Since(since).Round(10*time.Millisecond), utils.FormatMemorySummary())
 }
 
 func StartEngine() Engine {
+	bootT0 := time.Now()
 	phaseT0 := time.Now()
 	prevGCPercent := debug.SetGCPercent(5)
 	defer func() {
 		debug.SetGCPercent(prevGCPercent)
 		debug.FreeOSMemory()
 	}()
+
+	if cgroupLim, softLim := utils.ConfigureRuntimeMemoryLimit(0.75); cgroupLim > 0 {
+		fmt.Printf("[engine] Container RAM limit: %s -> Go soft memory limit: %s (GOGC=5)\n",
+			utils.FormatBytes(cgroupLim), utils.FormatBytes(softLim))
+	} else {
+		fmt.Println("[engine] Starting transit engine (GOGC=5)")
+	}
 
 	var e Engine
 	e.disruptionsMu = &sync.RWMutex{}
@@ -100,30 +84,56 @@ func StartEngine() Engine {
 		return s
 	}
 
-	extra, err := utils.LoadExtra()
+	fmt.Println("[engine 1/6] Loading extra.bin...")
+	extraBar := utils.NewProgressBar("extra.bin", 0, utils.ProgressUnitBytes)
+	extra, shapeIDs, shapeCounts, shapePoints, err := utils.LoadExtraFast(extraBar)
 	if err == nil && extra != nil {
 		e.Extras = *extra
 		extra = nil
+	} else if err != nil {
+		extraBar.Finish()
+		log.Printf("[engine] warning: failed to load extra.bin: %v", err)
 	}
 
 	for i := range e.Extras.BikeParkings {
 		e.Extras.BikeParkings[i].Name = intern(e.Extras.BikeParkings[i].Name)
 	}
 
-	e.shapesIndex = make(map[string][][2]float64, 15000)
-	for _, s := range e.Extras.Shapes {
-		sid := intern(s.ShapeID)
-		e.shapesIndex[sid] = append(e.shapesIndex[sid], [2]float64{s.Lat, s.Lon})
-	}
-	for id, pts := range e.shapesIndex {
-		pts = slices.Clip(pts)
-		e.shapesIndex[id] = pts
-		clean := intern(utils.IdRemoveIDFMPrefix(id))
-		if clean != id {
-			e.shapesIndex[clean] = pts
+	e.shapesIndex = make(map[string][][2]float64, max(15000, len(shapeIDs)*2))
+	if len(shapeIDs) > 0 {
+		offset := 0
+		for i, rawID := range shapeIDs {
+			cnt := int(shapeCounts[i])
+			if offset+cnt > len(shapePoints) {
+				cnt = max(0, len(shapePoints)-offset)
+			}
+			pts := shapePoints[offset : offset+cnt : offset+cnt]
+			offset += cnt
+			sid := intern(rawID)
+			e.shapesIndex[sid] = pts
+			clean := intern(utils.IdRemoveIDFMPrefix(sid))
+			if clean != sid {
+				e.shapesIndex[clean] = pts
+			}
 		}
+		shapeIDs = nil
+		shapeCounts = nil
+		shapePoints = nil
+	} else {
+		for _, s := range e.Extras.Shapes {
+			sid := intern(s.ShapeID)
+			e.shapesIndex[sid] = append(e.shapesIndex[sid], [2]float64{s.Lat, s.Lon})
+		}
+		for id, pts := range e.shapesIndex {
+			pts = slices.Clip(pts)
+			e.shapesIndex[id] = pts
+			clean := intern(utils.IdRemoveIDFMPrefix(id))
+			if clean != id {
+				e.shapesIndex[clean] = pts
+			}
+		}
+		e.Extras.Shapes = nil
 	}
-	e.Extras.Shapes = nil
 
 	e.shapesByType = make(map[types.RouteType][]ShapeEntry)
 	for id, pts := range e.shapesIndex {
@@ -191,7 +201,9 @@ func StartEngine() Engine {
 	logStartupPhase("LoadExtra", phaseT0)
 
 	phaseT0 = time.Now()
-	net, err := utils.LoadNetwork()
+	fmt.Println("[engine 2/6] Loading network.bin...")
+	netBar := utils.NewProgressBar("network.bin", 0, utils.ProgressUnitBytes)
+	net, alreadyEnriched, err := utils.LoadNetworkWithProgress(netBar)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -200,12 +212,19 @@ func StartEngine() Engine {
 	e.StopTimesCount = len(e.Net.StopTimes)
 	runtime.GC()
 	debug.FreeOSMemory()
-	logStartupPhase("LoadNetwork", phaseT0)
+	logStartupPhase(fmt.Sprintf("LoadNetwork (%s stops, %s routes, %s trips, %s stop_times)",
+		utils.FormatCount(int64(len(e.Net.Stops))),
+		utils.FormatCount(int64(len(e.Net.Routes))),
+		utils.FormatCount(int64(len(e.Net.Trips))),
+		utils.FormatCount(int64(e.StopTimesCount))), phaseT0)
 
 	phaseT0 = time.Now()
+	fmt.Println("[engine 3/6] Indexing stops, routes, and trips...")
 
-	utils.EnrichRoutesWithVehicles(e.Net.Routes)
-	utils.EnrichTripsHeadsignWithTerminus(&e.Net)
+	if !alreadyEnriched {
+		utils.EnrichRoutesWithVehicles(e.Net.Routes)
+		utils.EnrichTripsHeadsignWithTerminus(&e.Net)
+	}
 
 	for i := range e.Net.Routes {
 		r := &e.Net.Routes[i]
@@ -307,7 +326,11 @@ func StartEngine() Engine {
 		runtime.GC()
 	}
 
+	tripBar := utils.NewProgressBar("index trips", int64(len(e.Net.Trips)), utils.ProgressUnitItems)
 	for i := range e.Net.Trips {
+		if i%16384 == 0 {
+			tripBar.Set(int64(i))
+		}
 		t := &e.Net.Trips[i]
 		t.RID = intern(t.RID)
 		t.ServiceID = intern(t.ServiceID)
@@ -318,31 +341,48 @@ func StartEngine() Engine {
 			e.CalendarIndex.GetOrRegisterService(t.ServiceID)
 		}
 	}
+	tripBar.Finish()
 	internPool = nil
 	runtime.GC()
 	logStartupPhase("Enrich+Intern", phaseT0)
 
 	phaseT0 = time.Now()
-	e.Graph = utils.BuildGraph(&e.Net, e.CalendarIndex)
+	fmt.Println("[engine 4/6] Building transit graph...")
+	graphBar := utils.NewProgressBar("build graph", int64(len(e.Net.StopTimes)), utils.ProgressUnitItems)
+	e.Graph = utils.BuildGraphWithProgress(&e.Net, e.CalendarIndex, graphBar)
 
 	e.Net.StopTimes = nil
 	e.Net.Transfers = nil
 	runtime.GC()
 	debug.FreeOSMemory()
-	logStartupPhase("BuildGraph", phaseT0)
+	logStartupPhase(fmt.Sprintf("BuildGraph (%s nodes)", utils.FormatCount(int64(len(e.Graph)))), phaseT0)
 
 	phaseT0 = time.Now()
-	e.ReverseGraph = utils.BuildReverseGraph(e.Graph)
+	fmt.Println("[engine 5/6] Building reverse graph & trip indices...")
+	revBar := utils.NewProgressBar("reverse graph", int64(len(e.Graph)), utils.ProgressUnitItems)
+	e.ReverseGraph = utils.BuildReverseGraphWithProgress(e.Graph, revBar)
 	e.buildTripLookupIndices()
 	runtime.GC()
 	debug.FreeOSMemory()
 	logStartupPhase("BuildReverseGraph", phaseT0)
 
-	e.FetchDisruptions()
-	runtime.GC()
-	e.FetchDelays()
+	phaseT0 = time.Now()
+	fmt.Println("[engine 6/6] Fetching initial disruptions & realtime delays...")
+	var primWG sync.WaitGroup
+	primWG.Add(2)
+	go func() {
+		defer primWG.Done()
+		e.FetchDisruptions()
+	}()
+	go func() {
+		defer primWG.Done()
+		e.FetchDelays()
+	}()
+	primWG.Wait()
 	runtime.GC()
 	debug.FreeOSMemory()
+	logStartupPhase("FetchDisruptions+Delays", phaseT0)
+	logStartupPhase("EngineReady (total)", bootT0)
 
 	go func() {
 		ticker := time.NewTicker(5 * time.Minute)

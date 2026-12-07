@@ -24,7 +24,10 @@ func BuildGraph(net *types.Network, calIndex ...*CalendarIndex) types.GraphType 
 	if len(calIndex) > 0 {
 		ci = calIndex[0]
 	}
+	return BuildGraphWithProgress(net, ci, nil)
+}
 
+func BuildGraphWithProgress(net *types.Network, ci *CalendarIndex, bar *ProgressBar) types.GraphType {
 	intern := make(map[string]string, len(net.Stops)+len(net.Routes)+4096)
 	graph := make(types.GraphType, len(net.Stops))
 	tripIndexMap := make(map[string]uint32, len(net.Trips)*2)
@@ -38,6 +41,9 @@ func BuildGraph(net *types.Network, calIndex ...*CalendarIndex) types.GraphType 
 	}
 
 	stopsTime := net.StopTimes
+	if bar != nil && len(stopsTime) > 0 {
+		bar.SetTotal(int64(len(stopsTime)))
+	}
 
 	type edgeKey struct {
 		from string
@@ -46,7 +52,11 @@ func BuildGraph(net *types.Network, calIndex ...*CalendarIndex) types.GraphType 
 	}
 	edgeIndices := make(map[edgeKey]int, len(net.Stops)*2)
 
+	const progressStep = 65536
 	for i := 1; i < len(stopsTime); i++ {
+		if bar != nil && i%progressStep == 0 {
+			bar.Set(int64(i))
+		}
 		prev := stopsTime[i-1]
 		curr := stopsTime[i]
 
@@ -226,13 +236,28 @@ func BuildGraph(net *types.Network, calIndex ...*CalendarIndex) types.GraphType 
 	for fromSID, edges := range graph {
 		graph[fromSID] = slices.Clip(edges)
 	}
+	if bar != nil {
+		bar.Finish()
+	}
 
 	return graph
 }
 
 func BuildReverseGraph(graph types.GraphType) types.GraphType {
+	return BuildReverseGraphWithProgress(graph, nil)
+}
+
+func BuildReverseGraphWithProgress(graph types.GraphType, bar *ProgressBar) types.GraphType {
+	if bar != nil && len(graph) > 0 {
+		bar.SetTotal(int64(len(graph)))
+	}
 	reverseGraph := make(types.GraphType, len(graph))
+	processed := 0
 	for _, edges := range graph {
+		processed++
+		if bar != nil && processed%2048 == 0 {
+			bar.Set(int64(processed))
+		}
 		for _, edge := range edges {
 			revEdge := edge
 			if len(edge.Schedules) > 1 {
@@ -250,6 +275,9 @@ func BuildReverseGraph(graph types.GraphType) types.GraphType {
 	}
 	for sid, edges := range reverseGraph {
 		reverseGraph[sid] = slices.Clip(edges)
+	}
+	if bar != nil {
+		bar.Finish()
 	}
 	return reverseGraph
 }

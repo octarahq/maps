@@ -5,13 +5,16 @@ import (
 	"maps/backend/internal/api"
 	"maps/backend/internal/engine"
 	"os"
+	"slices"
 )
 
 func main() {
 	if len(os.Args) > 1 {
 		if os.Args[1] == "dataget" {
 			cmd.RunFetchData()
-			os.RemoveAll("data/raw")
+			if !slices.Contains(os.Args[1:], "--skip-fetch") {
+				_ = os.RemoveAll("data/raw")
+			}
 			return
 		}
 	}
