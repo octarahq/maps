@@ -122,6 +122,9 @@ class Api {
             connection.inputStream.bufferedReader().use { reader ->
                 gson.fromJson<T>(reader, type)
             } ?: throw IllegalStateException("json is null")
+        } catch (e: Exception) {
+            android.util.Log.e("OctaraApi", "fetchGET failed for $url", e)
+            throw e
         } finally {
             connection.disconnect()
         }
