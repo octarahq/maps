@@ -14,6 +14,8 @@ import com.octara.maps.types.JourneyResponse
 import com.octara.maps.types.LegType
 import com.octara.maps.types.ParentStop
 import com.octara.maps.types.Position
+import com.octara.maps.types.RecalculateTripRequest
+import com.octara.maps.types.RecalculateTripResponse
 import com.octara.maps.types.Route
 import com.octara.maps.types.RouteType
 import com.octara.maps.types.Stop
@@ -129,6 +131,49 @@ class Api {
             connection.disconnect()
         }
     }
+
+    inline fun <reified Req, reified Res> postJSON(url: String, body: Req): Res {
+        val connection = (URL(url).openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            doOutput = true
+            connectTimeout = 10_000
+            readTimeout = 10_000
+            setRequestProperty("Content-Type", "application/json; charset=utf-8")
+        }
+
+        return try {
+            val payload = gson.toJson(body)
+            connection.outputStream.bufferedWriter(Charsets.UTF_8).use { writer ->
+                writer.write(payload)
+            }
+
+            val responseCode = connection.responseCode
+            if (responseCode !in 200..299) {
+                val errText = try { connection.errorStream?.bufferedReader()?.use { it.readText() } } catch (_: Exception) { null }
+                throw IllegalStateException("POST $url failed ($responseCode): $errText")
+            }
+
+            val type = object : com.google.gson.reflect.TypeToken<Res>() {}.type
+            connection.inputStream.bufferedReader().use { reader ->
+                gson.fromJson<Res>(reader, type)
+            } ?: throw IllegalStateException("json is null")
+        } catch (e: Exception) {
+            android.util.Log.e("OctaraApi", "postJSON failed for $url", e)
+            throw e
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    suspend fun recalculateTrip(request: RecalculateTripRequest): RecalculateTripResponse? =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                postJSON<RecalculateTripRequest, RecalculateTripResponse>(
+                    "$BASE_URL/transit/recalculate",
+                    request
+                )
+            }.getOrNull()
+        }
 
     private data class StopResponse(
         val total: Int,

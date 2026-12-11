@@ -34,12 +34,14 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.WifiOff
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -50,6 +52,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -66,8 +69,11 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.octara.maps.managers.ActiveNavigationManager
+import com.octara.maps.navigation.LocalRouter
+import com.octara.maps.navigation.Screen
 import com.octara.maps.types.LegType
 import com.octara.maps.types.ParsedTrip
+import com.octara.maps.types.RecalculateTripRequest
 import com.octara.maps.types.RouteType
 import com.octara.maps.ui.components.JourneyLegItem
 import com.octara.maps.ui.components.LegNavigationState
@@ -77,6 +83,9 @@ import com.octara.maps.utils.LocationManager
 import com.octara.maps.utils.TransitMotionTracker
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlin.math.abs
 
 private fun mergeLiveOverride(
     trip: ParsedTrip,
@@ -114,6 +123,7 @@ fun TransitNavigationScreen(
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val router = LocalRouter.current
     val handleExit: () -> Unit = {
         ActiveNavigationManager.clearActiveNavigation(context)
         onBack()
@@ -189,8 +199,11 @@ fun TransitNavigationScreen(
         }
     }
 
-    LaunchedEffect(trip) {
-        ActiveNavigationManager.saveActiveNavigation(context, trip)
+    var activeTrip by remember(trip) { mutableStateOf(trip) }
+    var noServiceWarning by remember(trip) { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(activeTrip) {
+        ActiveNavigationManager.saveActiveNavigation(context, activeTrip)
     }
 
     val realLocation by LocationManager.currentLocation.collectAsState()
@@ -223,8 +236,8 @@ fun TransitNavigationScreen(
     var liveLegOverrides by remember(trip) { mutableStateOf<Map<Int, Api.LegLiveInfo>>(emptyMap()) }
     var liveArrivalPlatforms by remember(trip) { mutableStateOf<Map<Int, Api.PlatformInfo>>(emptyMap()) }
 
-    val liveTrip = remember(trip, liveLegOverrides) {
-        mergeLiveOverride(trip, liveLegOverrides)
+    val liveTrip = remember(activeTrip, liveLegOverrides) {
+        mergeLiveOverride(activeTrip, liveLegOverrides)
     }
 
     val platformHints = remember(liveArrivalPlatforms) {
@@ -260,6 +273,123 @@ fun TransitNavigationScreen(
         )
     }
 
+    val recalcMutex = remember(trip) { Mutex() }
+    var lastRecalcWallMs by remember(trip) { mutableLongStateOf(0L) }
+    var lastObservedActiveLeg by remember(trip) { mutableIntStateOf(-1) }
+    val apiClient = remember { Api() }
+
+    val currentProgressState by rememberUpdatedState(progress)
+    val currentActiveTripState by rememberUpdatedState(activeTrip)
+    val currentLocationState by rememberUpdatedState(realLocation)
+    val currentSpeedState by rememberUpdatedState(lastFixSpeedMps)
+    val currentOnlineState by rememberUpdatedState(isNetworkOnline)
+
+    fun applyRecalculatedTrip(newTrip: ParsedTrip) {
+        val prevTrip = currentActiveTripState
+        if (newTrip != prevTrip && newTrip.legs.isNotEmpty()) {
+            val curActiveIdx = currentProgressState.activeLegIndex
+            tracker.syncAfterTripRecalculation(prevTrip, newTrip, curActiveIdx)
+            val changedIndices = mutableSetOf<Int>()
+            for (idx in curActiveIdx..newTrip.legs.lastIndex) {
+                val oldL = prevTrip.legs.getOrNull(idx)
+                val newL = newTrip.legs.getOrNull(idx)
+                if (oldL == null || oldL.tripIndex != newL?.tripIndex ||
+                    oldL.departureTime != newL.departureTime ||
+                    oldL.arrivalTime != newL.arrivalTime
+                ) {
+                    changedIndices.add(idx)
+                }
+            }
+            if (changedIndices.isNotEmpty()) {
+                liveLegOverrides = liveLegOverrides.filterKeys { it !in changedIndices }
+                liveArrivalPlatforms = liveArrivalPlatforms.filterKeys { it !in changedIndices }
+            }
+            activeTrip = newTrip
+        }
+    }
+
+    suspend fun performRecalculate(forceSnap: Boolean) {
+        if (!currentOnlineState) return
+        recalcMutex.withLock {
+            val nowMs = System.currentTimeMillis()
+            val curProgress = currentProgressState
+            val curTrip = currentActiveTripState
+            val curIdx = curProgress.activeLegIndex
+            val legState = tracker.stateForLeg(curIdx)
+            val obsStop = legState.observedDepartures.keys.maxOrNull()
+                ?: if (curProgress.hasBoarded) curProgress.activeStopPosition else null
+            val obsMs = obsStop?.let { legState.observedDepartures[it] }
+                ?: if (curProgress.hasBoarded && curProgress.activeStopPosition != null) nowMs else null
+
+            val req = RecalculateTripRequest(
+                trip = curTrip,
+                activeLegIndex = curIdx,
+                currentTime = formatMillisLike(curTrip.departureTime, nowMs),
+                currentLat = currentLocationState?.first?.toDouble(),
+                currentLon = currentLocationState?.second?.toDouble(),
+                speedMps = currentSpeedState?.toDouble(),
+                activeStopPosition = curProgress.activeStopPosition,
+                isAtStop = curProgress.isAtStop,
+                hasBoarded = curProgress.hasBoarded,
+                observedStopPosition = obsStop,
+                observedTime = obsMs?.let { formatMillisLike(curTrip.departureTime, it) },
+                forceSnapToNow = forceSnap
+            )
+
+            lastRecalcWallMs = nowMs
+            val resp = apiClient.recalculateTrip(req) ?: return@withLock
+            if (resp.noService) {
+                noServiceWarning = resp.noServiceMessage
+                    ?: "Aucun prochain départ disponible sur cette ligne"
+                resp.trip?.let { applyRecalculatedTrip(it) }
+            } else {
+                noServiceWarning = null
+                if (resp.updated && resp.trip != null) {
+                    applyRecalculatedTrip(resp.trip)
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(trip, resyncTick, networkReconnectTick) {
+        if (resyncTick > 0 || networkReconnectTick > 0) {
+            lastRecalcWallMs = 0L
+        }
+        while (true) {
+            val curNow = System.currentTimeMillis()
+            val curProgress = currentProgressState
+            val curTrip = currentActiveTripState
+            val curIdx = curProgress.activeLegIndex
+            val legChanged = lastObservedActiveLeg != -1 && curIdx != lastObservedActiveLeg
+            lastObservedActiveLeg = curIdx
+
+            val enteredTransitLegEarly = legChanged &&
+                curTrip.legs.getOrNull(curIdx)?.type == LegType.TRANSIT
+            val decision = detectRecalculationTrigger(
+                trip = curTrip,
+                progress = curProgress,
+                tracker = tracker,
+                nowMillis = curNow,
+                location = currentLocationState,
+                gpsSpeedMps = currentSpeedState
+            )
+            val elapsed = curNow - lastRecalcWallMs
+
+            when {
+                enteredTransitLegEarly || (resyncTick > 0 && lastRecalcWallMs == 0L) -> {
+                    performRecalculate(forceSnap = true)
+                }
+                decision.shouldRecalc && elapsed >= 6_000L -> {
+                    performRecalculate(forceSnap = decision.forceSnapToNow)
+                }
+                elapsed >= 20_000L -> {
+                    performRecalculate(forceSnap = false)
+                }
+            }
+            delay(2_000L)
+        }
+    }
+
     LaunchedEffect(motionState.lastDepartureAccelMillis) {
         if (motionState.lastDepartureAccelMillis > 0L &&
             progress.isAtStop &&
@@ -291,10 +421,12 @@ fun TransitNavigationScreen(
         }
     }
 
-    LaunchedEffect(progress.activeLegIndex, trip, resyncTick, networkReconnectTick) {
+    val legScheduleKey = activeTrip.legs.joinToString("|") { "${it.tripIndex}:${it.departureTime}:${it.fromSID}:${it.toSID}" }
+    LaunchedEffect(progress.activeLegIndex, legScheduleKey, resyncTick, networkReconnectTick) {
         val api = Api()
+        val snapshotTrip = activeTrip
         val targetIndices = buildList {
-            trip.legs.forEachIndexed { idx, l ->
+            snapshotTrip.legs.forEachIndexed { idx, l ->
                 if (l.type == LegType.TRANSIT && idx >= progress.activeLegIndex) {
                     add(idx)
                 }
@@ -305,12 +437,20 @@ fun TransitNavigationScreen(
         while (true) {
             var allComplete = true
             for (idx in targetIndices) {
-                val curLeg = mergeLiveOverride(trip, liveLegOverrides).legs.getOrNull(idx) ?: continue
+                val curLeg = mergeLiveOverride(currentActiveTripState, liveLegOverrides).legs.getOrNull(idx) ?: continue
+                val prevOverride = liveLegOverrides[idx]
                 val liveInfo = api.getLiveLegInfo(curLeg)
                 if (liveInfo != null) {
                     liveLegOverrides = liveLegOverrides + (idx to liveInfo)
+                    val delayChanged = prevOverride == null ||
+                        abs(liveInfo.dep_delay_sec - prevOverride.dep_delay_sec) >= 60 ||
+                        abs(liveInfo.arr_delay_sec - prevOverride.arr_delay_sec) >= 60 ||
+                        liveInfo.cancelled != prevOverride.cancelled
+                    if (delayChanged && (liveInfo.cancelled || abs(liveInfo.dep_delay_sec) >= 60 || abs(liveInfo.arr_delay_sec) >= 60)) {
+                        lastRecalcWallMs = 0L
+                    }
                 }
-                val mergedLeg = mergeLiveOverride(trip, liveLegOverrides).legs.getOrNull(idx) ?: curLeg
+                val mergedLeg = mergeLiveOverride(currentActiveTripState, liveLegOverrides).legs.getOrNull(idx) ?: curLeg
                 val arrInfo = api.resolveLiveArrivalPlatform(
                     leg = mergedLeg,
                     preloadedLive = liveInfo,
@@ -525,6 +665,65 @@ fun TransitNavigationScreen(
                                         fontWeight = FontWeight.SemiBold,
                                         color = AppTheme.colors.warningText
                                     )
+                                }
+                            }
+                        }
+
+                        AnimatedVisibility(visible = noServiceWarning != null) {
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = MaterialTheme.colorScheme.errorContainer,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 8.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Warning,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.error,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Text(
+                                            text = noServiceWarning ?: "",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.onErrorContainer
+                                        )
+                                    }
+                                    TextButton(
+                                        onClick = {
+                                            val lastLeg = activeTrip.legs.lastOrNull()
+                                            ActiveNavigationManager.clearActiveNavigation(context)
+                                            router.navigateTo(
+                                                Screen.JourneyPlanner(
+                                                    toStopId = activeTrip.toSID,
+                                                    toStopName = lastLeg?.toStopName?.takeIf { it.isNotBlank() } ?: "Destination",
+                                                    toLat = lastLeg?.toLat?.takeIf { it != 0.0 },
+                                                    toLon = lastLeg?.toLon?.takeIf { it != 0.0 }
+                                                ),
+                                                popCurrent = true
+                                            )
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                    ) {
+                                        Text(
+                                            text = "Autre trajet",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
                                 }
                             }
                         }

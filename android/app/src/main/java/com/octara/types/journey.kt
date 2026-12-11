@@ -132,6 +132,31 @@ data class TripPositionInTrain(
     @SerializedName("pos_avg") val posAvg: TrainPosition = TrainPosition.UNKNOWN
 )
 
+data class RecalculateTripRequest(
+    @SerializedName("trip") val trip: ParsedTrip,
+    @SerializedName("active_leg_index") val activeLegIndex: Int,
+    @SerializedName("current_time") val currentTime: String? = null,
+    @SerializedName("current_lat") val currentLat: Double? = null,
+    @SerializedName("current_lon") val currentLon: Double? = null,
+    @SerializedName("speed_mps") val speedMps: Double? = null,
+    @SerializedName("active_stop_position") val activeStopPosition: Int? = null,
+    @SerializedName("is_at_stop") val isAtStop: Boolean = false,
+    @SerializedName("has_boarded") val hasBoarded: Boolean = false,
+    @SerializedName("observed_stop_position") val observedStopPosition: Int? = null,
+    @SerializedName("observed_time") val observedTime: String? = null,
+    @SerializedName("force_snap_to_now") val forceSnapToNow: Boolean = false
+)
+
+data class RecalculateTripResponse(
+    @SerializedName("updated") val updated: Boolean = false,
+    @SerializedName("trip") val trip: ParsedTrip? = null,
+    @SerializedName("no_service") val noService: Boolean = false,
+    @SerializedName("no_service_leg_index") val noServiceLegIndex: Int = 0,
+    @SerializedName("no_service_message") val noServiceMessage: String? = null,
+    @SerializedName("shift_sec") val shiftSec: Int = 0,
+    @SerializedName("reason") val reason: String? = null
+)
+
 @JsonAdapter(LegType.Adapter::class)
 enum class LegType(val value: Int) {
     WALK(0),

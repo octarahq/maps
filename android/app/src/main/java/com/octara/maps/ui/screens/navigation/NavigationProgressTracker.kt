@@ -40,7 +40,8 @@ data class NavigationProgress(
     val remainingMinutes: Int,
     val arrivalTimeText: String,
     val adjustedLegs: List<TripLeg>,
-    val gpsSynced: Boolean
+    val gpsSynced: Boolean,
+    val hasBoarded: Boolean = false
 )
 
 data class StopNode(
@@ -92,6 +93,24 @@ class NavigationSessionTracker {
     fun resetForResync() {
         maxReachedLegIndex = 0
         legStates.values.forEach { it.reset() }
+    }
+
+    fun syncAfterTripRecalculation(oldTrip: ParsedTrip, newTrip: ParsedTrip, activeLegIndex: Int) {
+        for (idx in activeLegIndex..newTrip.legs.lastIndex) {
+            val oldLeg = oldTrip.legs.getOrNull(idx)
+            val newLeg = newTrip.legs.getOrNull(idx) ?: continue
+            val scheduleChanged = oldLeg == null ||
+                oldLeg.tripIndex != newLeg.tripIndex ||
+                oldLeg.departureTime != newLeg.departureTime
+            if (scheduleChanged) {
+                val st = legStates[idx] ?: continue
+                st.observedDepartures.clear()
+                st.plannedAtDeparture.clear()
+                if (idx > activeLegIndex) {
+                    st.reset()
+                }
+            }
+        }
     }
 }
 
@@ -773,8 +792,17 @@ fun resolveTrackedNavigationProgress(
                 val leg = legs[idx]
                 if (leg.type != LegType.TRANSIT) continue
                 val dep = parseIsoTimeMillis(leg.departureTime)
-                if (dep != null && nowMillis < dep - 180_000L) continue
                 val d = legCorridorDistanceMeters(leg, lat, lon)
+                val nodesForLeg = buildLegStopNodes(leg)
+                val enterRadius = baseStopRadiiForRoute(leg.route?.routeType).first
+                val atLaterStop = nodesForLeg.drop(1).any { n ->
+                    (n.lat != 0.0 || n.lon != 0.0) &&
+                        geoDistanceMeters(lat, lon, n.lat, n.lon) <= enterRadius
+                }
+                val curLegType = legs[candidateIdx].type
+                val fastOnCorridor = gpsSpeedMps != null && gpsSpeedMps >= 4.0f && d != null && d <= 180f &&
+                    (curLegType == LegType.WALK || curLegType == LegType.TRANSFERT)
+                if (dep != null && nowMillis < dep - 180_000L && !atLaterStop && !fastOnCorridor) continue
                 if (d != null && d <= 220f) {
                     candidateIdx = idx
                 }
@@ -789,7 +817,11 @@ fun resolveTrackedNavigationProgress(
         val next = legs[candidateIdx + 1]
         val curArr = parseIsoTimeMillis(cur.arrivalTime)
         val nextDep = parseIsoTimeMillis(next.departureTime)
-        val arriveThreshold = if (cur.type == LegType.TRANSFERT) 45f else 120f
+        val arriveThreshold = when {
+            cur.type == LegType.TRANSFERT -> 45f
+            next.route?.routeType == RouteType.TRAIN -> 165f
+            else -> 120f
+        }
         val atStationByGps = if (freshLocation != null && (next.fromLat != 0.0 || next.fromLon != 0.0)) {
             geoDistanceMeters(freshLocation.first.toDouble(), freshLocation.second.toDouble(), next.fromLat, next.fromLon) <= arriveThreshold
         } else false
@@ -924,6 +956,7 @@ fun resolveTrackedNavigationProgress(
     val notBoardedYet = if (activeLeg.type == LegType.TRANSIT) {
         when {
             gpsMatch != null -> gpsMatch.stopPosition == 0 && gpsMatch.isAtStop && !gpsMatch.leftStartByGps
+            gpsIsFresh && !legState.hasLeftStart && legState.furthestStop == 0 -> true
             else -> depMillis != null && nowMillis < depMillis
         }
     } else false
@@ -1060,6 +1093,104 @@ fun resolveTrackedNavigationProgress(
         remainingMinutes = remainingMinutes,
         arrivalTimeText = arrivalTimeText,
         adjustedLegs = adjustedLegs,
-        gpsSynced = gpsIsFresh
+        gpsSynced = gpsIsFresh,
+        hasBoarded = activeLeg.type == LegType.TRANSIT && !notBoardedYet
     )
+}
+
+data class RecalcTriggerDecision(
+    val shouldRecalc: Boolean,
+    val forceSnapToNow: Boolean = false
+)
+
+internal fun detectRecalculationTrigger(
+    trip: ParsedTrip,
+    progress: NavigationProgress,
+    tracker: NavigationSessionTracker,
+    nowMillis: Long,
+    location: Pair<Float, Float>?,
+    gpsSpeedMps: Float?
+): RecalcTriggerDecision {
+    val activeIdx = progress.activeLegIndex
+    val leg = trip.legs.getOrNull(activeIdx) ?: return RecalcTriggerDecision(false)
+
+    return when (leg.type) {
+        LegType.WALK, LegType.BIKE -> {
+            val hasNextTransit = trip.legs.drop(activeIdx + 1).any { it.type == LegType.TRANSIT }
+            if (!hasNextTransit) return RecalcTriggerDecision(false)
+            if (gpsSpeedMps != null && gpsSpeedMps >= 4.0f) {
+                return RecalcTriggerDecision(shouldRecalc = true, forceSnapToNow = true)
+            }
+            if (location != null && (leg.toLat != 0.0 || leg.toLon != 0.0)) {
+                val distKm = geoDistanceMeters(
+                    location.first.toDouble(),
+                    location.second.toDouble(),
+                    leg.toLat,
+                    leg.toLon
+                ) / 1000.0
+                val speedKmh = if (leg.type == LegType.BIKE) 15.0 else 4.8
+                val estWalkMs = ((distKm / speedKmh) * 3600_000.0).toLong()
+                val plannedArrMs = parseIsoTimeMillis(leg.arrivalTime)
+                if (plannedArrMs != null && abs((nowMillis + estWalkMs) - plannedArrMs) >= 60_000L) {
+                    return RecalcTriggerDecision(shouldRecalc = true, forceSnapToNow = false)
+                }
+            }
+            RecalcTriggerDecision(false)
+        }
+
+        LegType.TRANSFERT -> {
+            val nextTransit = trip.legs.getOrNull(activeIdx + 1)
+            val nextDepMs = parseIsoTimeMillis(nextTransit?.departureTime)
+            if (progress.isAtStop && nextDepMs != null && nowMillis < nextDepMs - 60_000L) {
+                return RecalcTriggerDecision(shouldRecalc = true, forceSnapToNow = true)
+            }
+            if (nextDepMs != null && nowMillis > nextDepMs + 45_000L) {
+                return RecalcTriggerDecision(shouldRecalc = true, forceSnapToNow = false)
+            }
+            RecalcTriggerDecision(false)
+        }
+
+        LegType.TRANSIT -> {
+            val depMs = parseIsoTimeMillis(leg.departureTime)
+            val arrMs = parseIsoTimeMillis(leg.arrivalTime)
+            val legState = tracker.stateForLeg(activeIdx)
+
+            if (!progress.hasBoarded) {
+                if (progress.isAtStop && depMs != null && nowMillis < depMs - 45_000L) {
+                    return RecalcTriggerDecision(shouldRecalc = true, forceSnapToNow = true)
+                }
+                if (depMs != null && nowMillis > depMs + 45_000L) {
+                    return RecalcTriggerDecision(shouldRecalc = true, forceSnapToNow = false)
+                }
+            } else {
+                val obsStop = legState.observedDepartures.keys.maxOrNull()
+                if (obsStop != null) {
+                    val obsMs = legState.observedDepartures[obsStop]
+                    val plannedMs = buildLegStopNodes(leg).getOrNull(obsStop)?.depMillis
+                    if (obsMs != null && plannedMs != null && abs(obsMs - plannedMs) >= 45_000L) {
+                        return RecalcTriggerDecision(shouldRecalc = true, forceSnapToNow = false)
+                    }
+                }
+                val stopPos = progress.activeStopPosition
+                if (stopPos != null && stopPos >= 1) {
+                    val nodes = buildLegStopNodes(leg)
+                    val targetNodeTime = nodes.getOrNull(stopPos)?.let { it.arrMillis ?: it.depMillis }
+                    val prevNodeTime = nodes.getOrNull(stopPos - 1)?.let { it.depMillis ?: it.arrMillis }
+                    if (progress.isAtStop && targetNodeTime != null && abs(nowMillis - targetNodeTime) >= 60_000L) {
+                        return RecalcTriggerDecision(shouldRecalc = true, forceSnapToNow = false)
+                    }
+                    if (!progress.isAtStop && targetNodeTime != null && nowMillis > targetNodeTime + 60_000L) {
+                        return RecalcTriggerDecision(shouldRecalc = true, forceSnapToNow = false)
+                    }
+                    if (!progress.isAtStop && prevNodeTime != null && nowMillis < prevNodeTime - 60_000L) {
+                        return RecalcTriggerDecision(shouldRecalc = true, forceSnapToNow = false)
+                    }
+                }
+                if (arrMs != null && nowMillis > arrMs + 45_000L) {
+                    return RecalcTriggerDecision(shouldRecalc = true, forceSnapToNow = false)
+                }
+            }
+            RecalcTriggerDecision(false)
+        }
+    }
 }
