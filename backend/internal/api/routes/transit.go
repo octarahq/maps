@@ -210,6 +210,27 @@ func init() {
 		Path:    "/transit/leg-live",
 		Handler: handleTransitLegLive,
 	})
+
+	Register(ApiRoute{
+		Method:  http.MethodPost,
+		Path:    "/transit/recalculate",
+		Handler: handleTransitRecalculate,
+	})
+}
+
+func handleTransitRecalculate(c *gin.Context, e engine.Engine) {
+	var req engine.RecalculateTripRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid recalculate payload: " + err.Error()})
+		return
+	}
+	if len(req.Trip.Legs) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "trip.legs must not be empty"})
+		return
+	}
+
+	res := e.RecalculateTrip(req)
+	c.JSON(http.StatusOK, res)
 }
 
 func parseIsoOrParisTime(raw string) (time.Time, bool) {
