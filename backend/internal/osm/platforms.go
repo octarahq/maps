@@ -1021,6 +1021,11 @@ func ResolvePlatform(q PlatformQuery) PlatformResult {
 
 	plat, edgeLat, edgeLon, edgeDist, found := findBestPlatformDirect(q.Lat, q.Lon, normRef, normMode, q.AllowNearest)
 	if !found {
+		if normRef != "" {
+			if fallbackRes, okFB := resolveUnambiguousWithoutRef(q, normMode, normLine, travLat, travLon, hasTrav); okFB {
+				return fallbackRes
+			}
+		}
 		return PlatformResult{}
 	}
 
@@ -1056,6 +1061,125 @@ func ResolvePlatform(q PlatformQuery) PlatformResult {
 		ExitSide: exitSide,
 		Found:    true,
 	}
+}
+
+func resolveUnambiguousWithoutRef(q PlatformQuery, normMode, normLine string, travLat, travLon float64, hasTrav bool) (PlatformResult, bool) {
+	if len(stopPosGrid) == 0 || (normLine == "" && q.Headsign == "") {
+		return PlatformResult{}, false
+	}
+
+	const maxRadius = 250.0
+	centerLat := int(math.Floor(q.Lat * 100))
+	centerLon := int(math.Floor(q.Lon * 100))
+	cosLat := math.Cos(q.Lat * math.Pi / 180.0)
+	normHS := normalizeHeadsign(q.Headsign)
+
+	type candidate struct {
+		score float64
+		res   PlatformResult
+	}
+	var cands []candidate
+
+	for dLat := -1; dLat <= 1; dLat++ {
+		for dLon := -1; dLon <= 1; dLon++ {
+			for _, sp := range stopPosGrid[gridKey{centerLat + dLat, centerLon + dLon}] {
+				d := utils.CoordsGetDistance(q.Lon, q.Lat, sp.Lon, sp.Lat) * 1000.0
+				if d > maxRadius {
+					continue
+				}
+				if normMode != "" && sp.Mode != "" && !modeMatches(sp.Mode, normMode) {
+					continue
+				}
+				if normLine != "" {
+					if sp.LineRef == "" || !tokenContains(sp.LineRef, normLine) {
+						continue
+					}
+				} else if normHS == "" || len(sp.Headsigns) == 0 || !headsignMatchesAny(normHS, sp.Headsigns) {
+					continue
+				}
+
+				score := d
+				if normHS != "" && len(sp.Headsigns) > 0 {
+					if headsignMatchesAny(normHS, sp.Headsigns) {
+						score -= 260.0
+					} else {
+						score += 200.0
+					}
+				}
+				dirLat, dirLon := travLat, travLon
+				hasDir := hasTrav
+				if sp.HasTangent {
+					dirLat, dirLon = sp.TanLat, sp.TanLon
+					hasDir = true
+					if hasTrav {
+						dot := (sp.TanLon*cosLat)*(travLon*cosLat) + sp.TanLat*travLat
+						if sp.HasDirected {
+							if dot < -0.2 {
+								continue
+							}
+							score -= 140.0 * dot
+						} else {
+							if dot < 0 {
+								dirLat, dirLon = -dirLat, -dirLon
+							}
+							score -= 40.0 * math.Abs(dot)
+						}
+					}
+				}
+				if !hasDir {
+					continue
+				}
+
+				adjPlat, edgeLat, edgeLon, edgeDist, okAdj := findNearestPlatformNear(sp.Lat, sp.Lon, sp.Level, "", normMode, 150.0)
+				if !okAdj {
+					continue
+				}
+				tLat, tLon := edgeLat, edgeLon
+				if edgeDist < 0.5 {
+					tLat, tLon = adjPlat.Lat, adjPlat.Lon
+				}
+				exitSide := computeExitSideWithDir(sp.Lat, sp.Lon, dirLat, dirLon, tLat, tLon)
+				if q.Ref != "" {
+					adjPlat.Ref = strings.TrimSpace(q.Ref)
+				}
+
+				cands = append(cands, candidate{
+					score: score,
+					res: PlatformResult{
+						Platform: adjPlat,
+						TrackLat: sp.Lat,
+						TrackLon: sp.Lon,
+						HasTrack: true,
+						ExitSide: exitSide,
+						Found:    true,
+					},
+				})
+			}
+		}
+	}
+
+	if len(cands) == 0 {
+		return PlatformResult{}, false
+	}
+
+	bestIdx := 0
+	for i := 1; i < len(cands); i++ {
+		if cands[i].score < cands[bestIdx].score {
+			bestIdx = i
+		}
+	}
+	best := cands[bestIdx]
+
+	agreedSide := best.res.ExitSide
+	if agreedSide != "" {
+		for _, c := range cands {
+			if c.score <= best.score+150.0 && c.res.ExitSide != "" && c.res.ExitSide != agreedSide {
+				best.res.ExitSide = ""
+				break
+			}
+		}
+	}
+	return best.res, true
 }
 
 func findBestStopPosition(lat, lon float64, normRef, normMode, normLine, headsign string, travLat, travLon float64, hasTrav, allowNearest bool) (StopPosition, bool) {

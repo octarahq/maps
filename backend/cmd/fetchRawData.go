@@ -102,9 +102,15 @@ func main() {
 	}
 
 	skipFetch := slices.Contains(os.Args[1:], "--skip-fetch")
+	forceRebuild := slices.Contains(os.Args[1:], "--force")
 	if skipFetch {
 		fmt.Println("[dataget] --skip-fetch set: reusing existing data/raw files")
 	}
+
+	const processedCacheMaxAge = 24 * time.Hour
+	processedCached := !forceRebuild && !skipFetch &&
+		isProcessedCacheFresh("data/processed/network.bin", "OMAPNET2", processedCacheMaxAge) &&
+		isProcessedCacheFresh("data/processed/extra.bin", "OMAPEXT2", processedCacheMaxAge)
 
 	var pbfEntry *struct {
 		Name     string
@@ -112,81 +118,90 @@ func main() {
 		FileType string
 		Path     string
 	}
-
-	if !skipFetch {
-		var rawSources []int
-		for i := range DataUrls {
-			if DataUrls[i].FileType == "pbf" {
-				pbfEntry = &DataUrls[i]
-				continue
-			}
-			rawSources = append(rawSources, i)
-		}
-
-		for stepIdx, idx := range rawSources {
-			d := DataUrls[idx]
-			if d.Name == "" || d.Url == "" {
-				continue
-			}
-			destPath := fmt.Sprintf("data/raw/%s", d.Name)
-			if d.Path != "" {
-				destPath = d.Path
-			}
-
-			fmt.Printf("[dataget %d/%d] Downloading %s...\n", stepIdx+1, len(rawSources), d.Name)
-			body, contentLen, err := fetchData(d.Url)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "[dataget] error fetching %s: %v\n", d.Name, err)
-				os.Exit(1)
-			}
-			if contentLen > 0 {
-				fmt.Printf("  - Connected: %s to download\n", utils.FormatBytes(contentLen))
-			} else {
-				fmt.Println("  - Connected: streaming (unknown size)")
-			}
-
-			dlBar := utils.NewProgressBar("download", contentLen, utils.ProgressUnitBytes)
-			tracked := &utils.ProgressReader{R: body, Bar: dlBar}
-
-			switch d.FileType {
-			case "zip":
-				err = saveAndExtractZip(tracked, "data/raw", dlBar)
-			default:
-				err = saveData(tracked, destPath)
-				dlBar.Finish()
-			}
-			_ = body.Close()
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "[dataget] error saving %s: %v\n", d.Name, err)
-				os.Exit(1)
-			}
+	for i := range DataUrls {
+		if DataUrls[i].FileType == "pbf" {
+			pbfEntry = &DataUrls[i]
+			break
 		}
 	}
 
-	fmt.Println("[dataget] Building data/processed/network.bin...")
-	netStart := time.Now()
-	if err := buildAndSaveNetwork("data/raw", "data/processed/network.bin", !skipFetch); err != nil {
-		fmt.Fprintf(os.Stderr, "[dataget] error building network.bin: %v\n", err)
-		os.Exit(1)
-	}
-	runtime.GC()
-	debug.FreeOSMemory()
-	fmt.Printf("[dataget] network.bin ready in %s (%s)\n",
-		time.Since(netStart).Round(100*time.Millisecond), utils.FormatMemorySummary())
+	if processedCached {
+		fmt.Println("[dataget] Skipping GTFS/CSV download and network/extra rebuild (cached < 24h; pass --force to rebuild)")
+	} else {
+		if !skipFetch {
+			var rawSources []int
+			for i := range DataUrls {
+				if DataUrls[i].FileType == "pbf" {
+					continue
+				}
+				rawSources = append(rawSources, i)
+			}
 
-	fmt.Println("[dataget] Building data/processed/extra.bin...")
-	extraStart := time.Now()
-	if err := buildAndSaveExtra("data/raw", "data/processed/extra.bin", !skipFetch); err != nil {
-		fmt.Fprintf(os.Stderr, "[dataget] error building extra.bin: %v\n", err)
-		os.Exit(1)
-	}
-	runtime.GC()
-	debug.FreeOSMemory()
-	fmt.Printf("[dataget] extra.bin ready in %s (%s)\n",
-		time.Since(extraStart).Round(100*time.Millisecond), utils.FormatMemorySummary())
+			for stepIdx, idx := range rawSources {
+				d := DataUrls[idx]
+				if d.Name == "" || d.Url == "" {
+					continue
+				}
+				destPath := fmt.Sprintf("data/raw/%s", d.Name)
+				if d.Path != "" {
+					destPath = d.Path
+				}
 
-	if !skipFetch {
-		_ = os.RemoveAll("data/raw")
+				fmt.Printf("[dataget %d/%d] Downloading %s...\n", stepIdx+1, len(rawSources), d.Name)
+				body, contentLen, err := fetchData(d.Url)
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "[dataget] error fetching %s: %v\n", d.Name, err)
+					os.Exit(1)
+				}
+				if contentLen > 0 {
+					fmt.Printf("  - Connected: %s to download\n", utils.FormatBytes(contentLen))
+				} else {
+					fmt.Println("  - Connected: streaming (unknown size)")
+				}
+
+				dlBar := utils.NewProgressBar("download", contentLen, utils.ProgressUnitBytes)
+				tracked := &utils.ProgressReader{R: body, Bar: dlBar}
+
+				switch d.FileType {
+				case "zip":
+					err = saveAndExtractZip(tracked, "data/raw", dlBar)
+				default:
+					err = saveData(tracked, destPath)
+					dlBar.Finish()
+				}
+				_ = body.Close()
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "[dataget] error saving %s: %v\n", d.Name, err)
+					os.Exit(1)
+				}
+			}
+		}
+
+		fmt.Println("[dataget] Building data/processed/network.bin...")
+		netStart := time.Now()
+		if err := buildAndSaveNetwork("data/raw", "data/processed/network.bin", !skipFetch); err != nil {
+			fmt.Fprintf(os.Stderr, "[dataget] error building network.bin: %v\n", err)
+			os.Exit(1)
+		}
+		runtime.GC()
+		debug.FreeOSMemory()
+		fmt.Printf("[dataget] network.bin ready in %s (%s)\n",
+			time.Since(netStart).Round(100*time.Millisecond), utils.FormatMemorySummary())
+
+		fmt.Println("[dataget] Building data/processed/extra.bin...")
+		extraStart := time.Now()
+		if err := buildAndSaveExtra("data/raw", "data/processed/extra.bin", !skipFetch); err != nil {
+			fmt.Fprintf(os.Stderr, "[dataget] error building extra.bin: %v\n", err)
+			os.Exit(1)
+		}
+		runtime.GC()
+		debug.FreeOSMemory()
+		fmt.Printf("[dataget] extra.bin ready in %s (%s)\n",
+			time.Since(extraStart).Round(100*time.Millisecond), utils.FormatMemorySummary())
+
+		if !skipFetch {
+			_ = os.RemoveAll("data/raw")
+		}
 	}
 
 	if !skipFetch && pbfEntry != nil {
@@ -222,6 +237,23 @@ func main() {
 
 	fmt.Printf("[dataget] Completed all steps in %s (%s)\n",
 		time.Since(totalStart).Round(100*time.Millisecond), utils.FormatMemorySummary())
+}
+
+func isProcessedCacheFresh(path, expectedMagic string, maxAge time.Duration) bool {
+	info, err := os.Stat(path)
+	if err != nil || info.Size() <= 1024 || time.Since(info.ModTime()) >= maxAge {
+		return false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	magic := make([]byte, len(expectedMagic))
+	if _, err := io.ReadFull(f, magic); err != nil {
+		return false
+	}
+	return string(magic) == expectedMagic
 }
 
 func buildAndSaveNetwork(rawDir, outPath string, cleanupConsumed bool) error {

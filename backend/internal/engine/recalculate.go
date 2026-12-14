@@ -12,18 +12,19 @@ import (
 )
 
 type RecalculateTripRequest struct {
-	Trip            types.ParsedTrip `json:"trip"`
-	ActiveLegIndex  int              `json:"active_leg_index"`
-	CurrentTime     *time.Time       `json:"current_time,omitempty"`
-	CurrentLat      *float64         `json:"current_lat,omitempty"`
-	CurrentLon      *float64         `json:"current_lon,omitempty"`
-	SpeedMps        *float64         `json:"speed_mps,omitempty"`
-	ActiveStopPos   *int             `json:"active_stop_position,omitempty"`
-	IsAtStop        bool             `json:"is_at_stop,omitempty"`
-	HasBoarded      bool             `json:"has_boarded,omitempty"`
-	ObservedStopPos *int             `json:"observed_stop_position,omitempty"`
-	ObservedTime    *time.Time       `json:"observed_time,omitempty"`
-	ForceSnapToNow  bool             `json:"force_snap_to_now,omitempty"`
+	Trip              types.ParsedTrip `json:"trip"`
+	ActiveLegIndex    int              `json:"active_leg_index"`
+	CurrentTime       *time.Time       `json:"current_time,omitempty"`
+	CurrentLat        *float64         `json:"current_lat,omitempty"`
+	CurrentLon        *float64         `json:"current_lon,omitempty"`
+	SpeedMps          *float64         `json:"speed_mps,omitempty"`
+	ActiveStopPos     *int             `json:"active_stop_position,omitempty"`
+	IsAtStop          bool             `json:"is_at_stop,omitempty"`
+	HasBoarded        bool             `json:"has_boarded,omitempty"`
+	ObservedStopPos   *int             `json:"observed_stop_position,omitempty"`
+	ObservedTime      *time.Time       `json:"observed_time,omitempty"`
+	ForceSnapToNow    bool             `json:"force_snap_to_now,omitempty"`
+	MissedTripIndices []uint32         `json:"missed_trip_indices,omitempty"`
 }
 
 type RecalculateTripResponse struct {
@@ -572,12 +573,16 @@ func (e *Engine) findBoardingTripCandidate(
 	fastApproach := req.SpeedMps != nil && *req.SpeedMps >= 3.0
 
 	var lookbackSec uint32
-	if isActiveLeg {
-		switch {
-		case req.ForceSnapToNow || fastApproach:
-			lookbackSec = 180
-		case req.IsAtStop:
-			lookbackSec = 90
+	if isActiveLeg && (req.ForceSnapToNow || fastApproach) {
+		lookbackSec = 180
+	}
+
+	missedSet := make(map[uint32]bool, len(req.MissedTripIndices))
+	if isActiveLeg && !req.HasBoarded {
+		for _, m := range req.MissedTripIndices {
+			if m > 0 {
+				missedSet[m] = true
+			}
 		}
 	}
 
@@ -603,7 +608,7 @@ func (e *Engine) findBoardingTripCandidate(
 		if s.Dep > maxDep+3600 {
 			break
 		}
-		if s.TripIndex == 0 || seenTrips[s.TripIndex] {
+		if s.TripIndex == 0 || seenTrips[s.TripIndex] || missedSet[s.TripIndex] {
 			continue
 		}
 		if len(activeServices) > 0 && (int(s.ServiceID) >= len(activeServices) || !activeServices[s.ServiceID]) {
