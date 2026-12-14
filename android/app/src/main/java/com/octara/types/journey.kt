@@ -144,7 +144,8 @@ data class RecalculateTripRequest(
     @SerializedName("has_boarded") val hasBoarded: Boolean = false,
     @SerializedName("observed_stop_position") val observedStopPosition: Int? = null,
     @SerializedName("observed_time") val observedTime: String? = null,
-    @SerializedName("force_snap_to_now") val forceSnapToNow: Boolean = false
+    @SerializedName("force_snap_to_now") val forceSnapToNow: Boolean = false,
+    @SerializedName("missed_trip_indices") val missedTripIndices: List<Long> = emptyList()
 )
 
 data class RecalculateTripResponse(

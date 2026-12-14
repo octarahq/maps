@@ -65,6 +65,7 @@ class LegGpsTrackState {
     val visitedStops: MutableSet<Int> = mutableSetOf()
     val observedDepartures: MutableMap<Int, Long> = mutableMapOf()
     val plannedAtDeparture: MutableMap<Int, Long> = mutableMapOf()
+    val missedTripIndices: MutableSet<Long> = mutableSetOf()
 
     fun reset() {
         lastAtStop = null
@@ -80,6 +81,7 @@ class LegGpsTrackState {
         visitedStops.clear()
         observedDepartures.clear()
         plannedAtDeparture.clear()
+        missedTripIndices.clear()
     }
 }
 
@@ -402,7 +404,7 @@ private fun updateAndResolveTransitGps(
 
         val schedDep = prevNode.depMillis
         val isUndergroundLine = leg.route?.routeType == RouteType.METRO
-        val nearOrAfterSchedDep = schedDep == null || nowMillis >= schedDep - 4 * 60_000L
+        val nearOrAfterSchedDep = prevAt == 0 || schedDep == null || nowMillis >= schedDep - 4 * 60_000L
         val gpsPinnedOrStale = (gpsFixMillis > 0L && (nowMillis - gpsFixMillis) >= 6_000L) ||
             (gpsSpeedMps == null && state.lastFixMovedMillis > 0L && (nowMillis - state.lastFixMovedMillis) >= 6_000L)
         val accelPinnedDeparture = isUndergroundLine &&
@@ -876,6 +878,28 @@ fun resolveTrackedNavigationProgress(
         }
         if (activeAnchorStop + 1 > legState.furthestStop) {
             legState.furthestStop = activeAnchorStop + 1
+        }
+        legState.lastAtStop = null
+        legState.stoppedAtStopMillis = null
+        legState.dwellMinDistToPrev = null
+        legState.dwellRefDistToNext = null
+    } else if (baseActiveLeg.type == LegType.TRANSIT &&
+        freshLocation == null &&
+        baseActiveLeg.route?.routeType == RouteType.METRO &&
+        legState.lastAtStop == 0 &&
+        !legState.hasLeftStart &&
+        nodes.size >= 2 &&
+        motionAccelMillis >= legState.lastAtStopMillis + 3_000L &&
+        (nowMillis - motionAccelMillis) in 0L..12_000L
+    ) {
+        if (0 !in legState.observedDepartures) {
+            legState.observedDepartures[0] = motionAccelMillis
+            nodes.getOrNull(0)?.depMillis?.let { legState.plannedAtDeparture[0] = it }
+        }
+        legState.visitedStops.add(0)
+        legState.hasLeftStart = true
+        if (legState.furthestStop < 1) {
+            legState.furthestStop = 1
         }
         legState.lastAtStop = null
         legState.stoppedAtStopMillis = null

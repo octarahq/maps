@@ -316,6 +316,13 @@ fun TransitNavigationScreen(
             val curTrip = currentActiveTripState
             val curIdx = curProgress.activeLegIndex
             val legState = tracker.stateForLeg(curIdx)
+            val curLeg = curTrip.legs.getOrNull(curIdx)
+            if (!curProgress.hasBoarded && curLeg?.type == LegType.TRANSIT && curLeg.tripIndex > 0L) {
+                val depMs = parseIsoTimeMillis(curLeg.departureTime)
+                if (depMs != null && nowMs > depMs + 45_000L) {
+                    legState.missedTripIndices.add(curLeg.tripIndex)
+                }
+            }
             val obsStop = legState.observedDepartures.keys.maxOrNull()
                 ?: if (curProgress.hasBoarded) curProgress.activeStopPosition else null
             val obsMs = obsStop?.let { legState.observedDepartures[it] }
@@ -333,7 +340,8 @@ fun TransitNavigationScreen(
                 hasBoarded = curProgress.hasBoarded,
                 observedStopPosition = obsStop,
                 observedTime = obsMs?.let { formatMillisLike(curTrip.departureTime, it) },
-                forceSnapToNow = forceSnap
+                forceSnapToNow = forceSnap,
+                missedTripIndices = legState.missedTripIndices.toList()
             )
 
             lastRecalcWallMs = nowMs
