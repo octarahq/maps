@@ -9,6 +9,7 @@ data/*
 android/app/build
 android/.gradle
 android/.kotlin
+android/.idea
 /tmp
 
 *.keystore
