@@ -355,7 +355,7 @@ func (e *Engine) CalculateRouteCordsToCordsWithDepartureTime(lonFrom, latFrom, l
 
 				if current.TripIndex > 0 {
 					for _, edge := range e.Graph[current.SID] {
-						if edge.RID == "" || ad.IsEdgeBlocked(&edge) {
+						if edge.RID == "" || ad.IsLineOrSectionBlocked(&edge) {
 							continue
 						}
 						if !utils.IsAccessible(edge.Wheelchair, route.Config.WheelchairOnly) {
@@ -413,22 +413,24 @@ func (e *Engine) CalculateRouteCordsToCordsWithDepartureTime(lonFrom, latFrom, l
 						}
 					}
 
-					alightKey := stateKey{SID: current.SID, TripIndex: 0, HasTransited: true}
-					bestAlight, existsAlight := visited[alightKey]
-					if !existsAlight || currCost < bestAlight.cost {
-						visited[alightKey] = routeNode{
-							time:     currTime,
-							cost:     currCost,
-							prevKey:  currKey,
-							prevEdge: types.Edge{FromSID: current.SID, ToSID: current.SID, Weight: 0},
-							hasPrev:  true,
+					if !ad.IsStopBlockedForLine(current.SID, currentState.prevEdge.RID) {
+						alightKey := stateKey{SID: current.SID, TripIndex: 0, HasTransited: true}
+						bestAlight, existsAlight := visited[alightKey]
+						if !existsAlight || currCost < bestAlight.cost {
+							visited[alightKey] = routeNode{
+								time:     currTime,
+								cost:     currCost,
+								prevKey:  currKey,
+								prevEdge: types.Edge{FromSID: current.SID, ToSID: current.SID, Weight: 0},
+								hasPrev:  true,
+							}
+							queue.Push(queueNode{
+								SID:          current.SID,
+								TripIndex:    0,
+								HasTransited: true,
+								Priority:     currCost,
+							}, currCost)
 						}
-						queue.Push(queueNode{
-							SID:          current.SID,
-							TripIndex:    0,
-							HasTransited: true,
-							Priority:     currCost,
-						}, currCost)
 					}
 				} else {
 					if arr, isArr := arrMap[current.SID]; isArr {
@@ -494,7 +496,7 @@ func (e *Engine) CalculateRouteCordsToCordsWithDepartureTime(lonFrom, latFrom, l
 								}, tentativeCost)
 							}
 						} else {
-							if ad.IsEdgeBlocked(&edge) || ad.IsStopBlocked(current.SID) {
+							if ad.IsLineOrSectionBlocked(&edge) || ad.IsStopBlockedForLine(current.SID, edge.RID) {
 								continue
 							}
 
@@ -690,15 +692,16 @@ func (e *Engine) CalculateRouteStopToStopWithDepartureTime(fromSID, toSID string
 		current, _ := queue.Pop()
 		currKey := stateKey{SID: current.SID, TripIndex: current.TripIndex, HasTransited: current.HasTransited}
 
-		if current.SID == toSID || utils.IdRemoveIDFMPrefix(current.SID) == cleanToSID {
-			found = true
-			destKey = currKey
-			break
-		}
-
 		currentState, ok := visited[currKey]
 		if !ok || current.Priority > currentState.cost {
 			continue
+		}
+
+		if (current.SID == toSID || utils.IdRemoveIDFMPrefix(current.SID) == cleanToSID) &&
+			(current.TripIndex == 0 || !ad.IsStopBlockedForLine(current.SID, currentState.prevEdge.RID)) {
+			found = true
+			destKey = currKey
+			break
 		}
 
 		currTime := currentState.time
@@ -706,7 +709,7 @@ func (e *Engine) CalculateRouteStopToStopWithDepartureTime(fromSID, toSID string
 
 		if current.TripIndex > 0 {
 			for _, edge := range e.Graph[current.SID] {
-				if edge.RID == "" || ad.IsEdgeBlocked(&edge) {
+				if edge.RID == "" || ad.IsLineOrSectionBlocked(&edge) {
 					continue
 				}
 				if !utils.IsAccessible(edge.Wheelchair, route.Config.WheelchairOnly) {
@@ -765,22 +768,24 @@ func (e *Engine) CalculateRouteStopToStopWithDepartureTime(fromSID, toSID string
 				}
 			}
 
-			alightKey := stateKey{SID: current.SID, TripIndex: 0, HasTransited: true}
-			bestAlight, existsAlight := visited[alightKey]
-			if !existsAlight || currCost < bestAlight.cost {
-				visited[alightKey] = routeNode{
-					time:     currTime,
-					cost:     currCost,
-					prevKey:  currKey,
-					prevEdge: types.Edge{FromSID: current.SID, ToSID: current.SID, Weight: 0},
-					hasPrev:  true,
+			if !ad.IsStopBlockedForLine(current.SID, currentState.prevEdge.RID) {
+				alightKey := stateKey{SID: current.SID, TripIndex: 0, HasTransited: true}
+				bestAlight, existsAlight := visited[alightKey]
+				if !existsAlight || currCost < bestAlight.cost {
+					visited[alightKey] = routeNode{
+						time:     currTime,
+						cost:     currCost,
+						prevKey:  currKey,
+						prevEdge: types.Edge{FromSID: current.SID, ToSID: current.SID, Weight: 0},
+						hasPrev:  true,
+					}
+					queue.Push(queueNode{
+						SID:          current.SID,
+						TripIndex:    0,
+						HasTransited: true,
+						Priority:     currCost,
+					}, currCost)
 				}
-				queue.Push(queueNode{
-					SID:          current.SID,
-					TripIndex:    0,
-					HasTransited: true,
-					Priority:     currCost,
-				}, currCost)
 			}
 		} else {
 			for _, edge := range e.Graph[current.SID] {
@@ -818,7 +823,7 @@ func (e *Engine) CalculateRouteStopToStopWithDepartureTime(fromSID, toSID string
 						}, tentativeCost)
 					}
 				} else {
-					if ad.IsEdgeBlocked(&edge) || ad.IsStopBlocked(current.SID) {
+					if ad.IsLineOrSectionBlocked(&edge) || ad.IsStopBlockedForLine(current.SID, edge.RID) {
 						continue
 					}
 
@@ -1251,7 +1256,7 @@ func (e *Engine) CalculateRouteCordsToCordsWithArrivalTime(lonFrom, latFrom, lon
 
 				if current.TripIndex > 0 {
 					for _, edge := range e.ReverseGraph[current.SID] {
-						if edge.RID == "" || ad.IsEdgeBlocked(&edge) {
+						if edge.RID == "" || ad.IsLineOrSectionBlocked(&edge) {
 							continue
 						}
 						if !utils.IsAccessible(edge.Wheelchair, route.Config.WheelchairOnly) {
@@ -1309,22 +1314,24 @@ func (e *Engine) CalculateRouteCordsToCordsWithArrivalTime(lonFrom, latFrom, lon
 						}
 					}
 
-					boardKey := stateKey{SID: current.SID, TripIndex: 0, HasTransited: true}
-					bestBoard, existsBoard := visited[boardKey]
-					if !existsBoard || currCost < bestBoard.cost {
-						visited[boardKey] = routeNode{
-							time:     currTime,
-							cost:     currCost,
-							prevKey:  currKey,
-							prevEdge: types.Edge{FromSID: current.SID, ToSID: current.SID, Weight: 0},
-							hasPrev:  true,
+					if !ad.IsStopBlockedForLine(current.SID, currentState.prevEdge.RID) {
+						boardKey := stateKey{SID: current.SID, TripIndex: 0, HasTransited: true}
+						bestBoard, existsBoard := visited[boardKey]
+						if !existsBoard || currCost < bestBoard.cost {
+							visited[boardKey] = routeNode{
+								time:     currTime,
+								cost:     currCost,
+								prevKey:  currKey,
+								prevEdge: types.Edge{FromSID: current.SID, ToSID: current.SID, Weight: 0},
+								hasPrev:  true,
+							}
+							queue.Push(queueNode{
+								SID:          current.SID,
+								TripIndex:    0,
+								HasTransited: true,
+								Priority:     currCost,
+							}, currCost)
 						}
-						queue.Push(queueNode{
-							SID:          current.SID,
-							TripIndex:    0,
-							HasTransited: true,
-							Priority:     currCost,
-						}, currCost)
 					}
 				} else {
 					if dep, isDep := depCandidateMap[current.SID]; isDep {
@@ -1397,7 +1404,7 @@ func (e *Engine) CalculateRouteCordsToCordsWithArrivalTime(lonFrom, latFrom, lon
 								}, tentativeCost)
 							}
 						} else {
-							if ad.IsEdgeBlocked(&edge) || ad.IsStopBlocked(current.SID) {
+							if ad.IsLineOrSectionBlocked(&edge) || ad.IsStopBlockedForLine(current.SID, edge.RID) {
 								continue
 							}
 
@@ -1573,15 +1580,16 @@ func (e *Engine) CalculateRouteStopToStopWithArrivalTime(fromSID, toSID string, 
 		current, _ := queue.Pop()
 		currKey := stateKey{SID: current.SID, TripIndex: current.TripIndex, HasTransited: current.HasTransited}
 
-		if current.SID == fromSID || utils.IdRemoveIDFMPrefix(current.SID) == cleanFromSID {
-			found = true
-			originKey = currKey
-			break
-		}
-
 		currentState, ok := visited[currKey]
 		if !ok || current.Priority > currentState.cost {
 			continue
+		}
+
+		if (current.SID == fromSID || utils.IdRemoveIDFMPrefix(current.SID) == cleanFromSID) &&
+			(current.TripIndex == 0 || !ad.IsStopBlockedForLine(current.SID, currentState.prevEdge.RID)) {
+			found = true
+			originKey = currKey
+			break
 		}
 
 		currTime := currentState.time
@@ -1589,7 +1597,7 @@ func (e *Engine) CalculateRouteStopToStopWithArrivalTime(fromSID, toSID string, 
 
 		if current.TripIndex > 0 {
 			for _, edge := range e.ReverseGraph[current.SID] {
-				if edge.RID == "" || ad.IsEdgeBlocked(&edge) {
+				if edge.RID == "" || ad.IsLineOrSectionBlocked(&edge) {
 					continue
 				}
 				if !utils.IsAccessible(edge.Wheelchair, route.Config.WheelchairOnly) {
@@ -1648,22 +1656,24 @@ func (e *Engine) CalculateRouteStopToStopWithArrivalTime(fromSID, toSID string, 
 				}
 			}
 
-			boardKey := stateKey{SID: current.SID, TripIndex: 0, HasTransited: true}
-			bestBoard, existsBoard := visited[boardKey]
-			if !existsBoard || currCost < bestBoard.cost {
-				visited[boardKey] = routeNode{
-					time:     currTime,
-					cost:     currCost,
-					prevKey:  currKey,
-					prevEdge: types.Edge{FromSID: current.SID, ToSID: current.SID, Weight: 0},
-					hasPrev:  true,
+			if !ad.IsStopBlockedForLine(current.SID, currentState.prevEdge.RID) {
+				boardKey := stateKey{SID: current.SID, TripIndex: 0, HasTransited: true}
+				bestBoard, existsBoard := visited[boardKey]
+				if !existsBoard || currCost < bestBoard.cost {
+					visited[boardKey] = routeNode{
+						time:     currTime,
+						cost:     currCost,
+						prevKey:  currKey,
+						prevEdge: types.Edge{FromSID: current.SID, ToSID: current.SID, Weight: 0},
+						hasPrev:  true,
+					}
+					queue.Push(queueNode{
+						SID:          current.SID,
+						TripIndex:    0,
+						HasTransited: true,
+						Priority:     currCost,
+					}, currCost)
 				}
-				queue.Push(queueNode{
-					SID:          current.SID,
-					TripIndex:    0,
-					HasTransited: true,
-					Priority:     currCost,
-				}, currCost)
 			}
 		} else {
 			for _, edge := range e.ReverseGraph[current.SID] {
@@ -1704,7 +1714,7 @@ func (e *Engine) CalculateRouteStopToStopWithArrivalTime(fromSID, toSID string, 
 						}, tentativeCost)
 					}
 				} else {
-					if ad.IsEdgeBlocked(&edge) || ad.IsStopBlocked(current.SID) {
+					if ad.IsLineOrSectionBlocked(&edge) || ad.IsStopBlockedForLine(current.SID, edge.RID) {
 						continue
 					}
 

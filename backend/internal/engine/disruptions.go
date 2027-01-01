@@ -485,15 +485,12 @@ func (e *Engine) markSectionBlocked(ad *ActiveDisruptions, rid, from, to string,
 	}
 }
 
-func (ad *ActiveDisruptions) IsEdgeBlocked(edge *types.Edge) bool {
+func (ad *ActiveDisruptions) IsLineOrSectionBlocked(edge *types.Edge) bool {
 	if ad == nil || edge == nil || edge.RID == "" {
 		return false
 	}
 	rid := utils.IdRemoveIDFMPrefix(edge.RID)
 	if ad.BlockedLines[rid] {
-		return true
-	}
-	if ad.IsStopBlockedOnLine(edge.FromSID, edge.RID) || ad.IsStopBlockedOnLine(edge.ToSID, edge.RID) {
 		return true
 	}
 	if len(ad.BlockedSections) == 0 {
@@ -512,6 +509,23 @@ func (ad *ActiveDisruptions) IsEdgeBlocked(edge *types.Edge) bool {
 		}
 	}
 	return false
+}
+
+func (ad *ActiveDisruptions) IsStopBlockedForLine(sid string, rid string) bool {
+	if ad == nil {
+		return false
+	}
+	return ad.IsStopBlocked(sid) || (rid != "" && ad.IsStopBlockedOnLine(sid, rid))
+}
+
+func (ad *ActiveDisruptions) IsEdgeBlocked(edge *types.Edge) bool {
+	if ad.IsLineOrSectionBlocked(edge) {
+		return true
+	}
+	if ad == nil || edge == nil || edge.RID == "" {
+		return false
+	}
+	return ad.IsStopBlockedOnLine(edge.FromSID, edge.RID) || ad.IsStopBlockedOnLine(edge.ToSID, edge.RID)
 }
 
 func (ad *ActiveDisruptions) IsEdgePerturbed(edge *types.Edge) bool {
