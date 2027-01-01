@@ -24,9 +24,30 @@ func normalize(s string) string {
 	return replacer.Replace(s)
 }
 
+func matchStopIDScore(rawID, rawQ, cleanQ string) (int, bool) {
+	if rawQ == "" && cleanQ == "" {
+		return 0, false
+	}
+	if rawQ != "" && strings.EqualFold(rawID, rawQ) {
+		return 0, true
+	}
+	cleanID := utils.IdRemoveIDFMPrefix(rawID)
+	if cleanQ != "" && cleanID != "" {
+		if strings.EqualFold(cleanID, cleanQ) {
+			return 0, true
+		}
+		if len(cleanQ) >= 3 && strings.HasPrefix(strings.ToLower(cleanID), cleanQ) {
+			return 5, true
+		}
+	}
+	return 0, false
+}
+
 func (e *Engine) SearchParentsStopsByName(query string) []types.ParentsStation {
+	rawQ := strings.TrimSpace(query)
+	cleanQ := strings.ToLower(utils.IdRemoveIDFMPrefix(rawQ))
 	normQ := strings.TrimSpace(normalize(query))
-	if normQ == "" {
+	if normQ == "" && cleanQ == "" {
 		return nil
 	}
 
@@ -39,6 +60,28 @@ func (e *Engine) SearchParentsStopsByName(query string) []types.ParentsStation {
 	seenNames := make(map[string]bool)
 
 	for _, stop := range e.Net.ParentsStations {
+		if score, ok := matchStopIDScore(stop.PID, rawQ, cleanQ); ok {
+			candidates = append(candidates, candidate{stop: stop, score: score})
+			continue
+		}
+		matchedChild := false
+		bestChildScore := 999
+		for _, childID := range stop.ChildrenStops {
+			if score, ok := matchStopIDScore(childID, rawQ, cleanQ); ok {
+				matchedChild = true
+				if score < bestChildScore {
+					bestChildScore = score
+				}
+				if bestChildScore == 0 {
+					break
+				}
+			}
+		}
+		if matchedChild {
+			candidates = append(candidates, candidate{stop: stop, score: bestChildScore})
+			continue
+		}
+
 		normName := normalize(stop.Name)
 
 		if normName == normQ {
